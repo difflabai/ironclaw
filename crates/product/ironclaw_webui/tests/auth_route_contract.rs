@@ -51,7 +51,7 @@ use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use rsa::pkcs8::{EncodePrivateKey, LineEnding};
 use rsa::traits::PublicKeyParts;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use serde_json::json;
 
 #[path = "support/harness.rs"]
@@ -779,7 +779,7 @@ const OIDC_KID: &str = "route-test-key";
 
 /// Fresh RSA keypair: PKCS#8 PEM (for signing) + public key (for the JWK).
 fn generate_oidc_key() -> (String, RsaPublicKey) {
-    let mut rng = rand_core::OsRng;
+    let mut rng = rand::rngs::SysRng;
     // 2048-bit is required, not just preferred: `jsonwebtoken` rejects
     // smaller RSA keys at sign time with `InvalidRsaKey("TooSmall")`, so
     // a faster 1024-bit test key is not an option here.
@@ -792,8 +792,8 @@ fn generate_oidc_key() -> (String, RsaPublicKey) {
 }
 
 fn oidc_jwk(public: &RsaPublicKey, kid: &str) -> serde_json::Value {
-    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.n().to_bytes_be());
-    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.e().to_bytes_be());
+    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.n_bytes());
+    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.e_bytes());
     json!({ "kty": "RSA", "alg": "RS256", "use": "sig", "kid": kid, "n": n, "e": e })
 }
 
@@ -934,7 +934,7 @@ async fn oidc_hs256_token_rejected_on_route() {
     let forged = encode(
         &header,
         &claims,
-        &EncodingKey::from_secret(public.n().to_bytes_be().as_slice()),
+        &EncodingKey::from_secret(&public.n_bytes()),
     )
     .expect("sign hs256");
 

@@ -94,6 +94,9 @@ impl ExtractionError {
 /// Typed errors for ZIP decompression safety checks.
 #[derive(Debug, thiserror::Error)]
 enum ZipEntryError {
+    #[error("invalid ZIP entry name: {0}")]
+    InvalidName(#[from] zip::result::ZipError),
+
     #[error("entry '{name}' decompressed size {size} exceeds per-entry limit {max}")]
     EntryTooLarge { name: String, size: u64, max: u64 },
 
@@ -257,7 +260,7 @@ fn bounded_read_zip_entry_with_limits<R: Read + ?Sized>(
     max_total: u64,
 ) -> Result<String, ZipEntryError> {
     let entry_size = file.size();
-    let entry_name = file.name().to_string();
+    let entry_name = file.name()?.into_owned();
 
     // Fast pre-check using declared header size (untrusted, but cheap reject)
     // against per-entry limit.
@@ -351,7 +354,10 @@ fn extract_pptx(data: &[u8]) -> Result<String, String> {
     let mut slide_names: Vec<String> = Vec::new();
     for i in 0..archive.len() {
         if let Ok(file) = archive.by_index(i) {
-            let name = file.name().to_string();
+            let name = file
+                .name()
+                .map_err(|e| format!("invalid ZIP entry name: {e}"))?
+                .into_owned();
             if name.starts_with("ppt/slides/slide") && name.ends_with(".xml") {
                 slide_names.push(name);
             }
@@ -419,7 +425,10 @@ fn extract_xlsx(data: &[u8]) -> Result<String, String> {
     let mut sheet_names: Vec<String> = Vec::new();
     for i in 0..archive.len() {
         if let Ok(file) = archive.by_index(i) {
-            let name = file.name().to_string();
+            let name = file
+                .name()
+                .map_err(|e| format!("invalid ZIP entry name: {e}"))?
+                .into_owned();
             if name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml") {
                 sheet_names.push(name);
             }

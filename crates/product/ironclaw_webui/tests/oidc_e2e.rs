@@ -24,7 +24,7 @@ use ironclaw_webui::{OidcAuthenticator, OidcAuthenticatorConfig};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use rsa::pkcs8::{EncodePrivateKey, LineEnding};
 use rsa::traits::PublicKeyParts;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use serde_json::json;
 
 const TEST_ISSUER: &str = "https://issuer.test";
@@ -38,7 +38,7 @@ struct TestKey {
 }
 
 fn generate_test_key() -> TestKey {
-    let mut rng = rand_core::OsRng;
+    let mut rng = rand::rngs::SysRng;
     // 2048-bit is required, not just preferred: `jsonwebtoken` rejects
     // smaller RSA keys at sign time with `InvalidRsaKey("TooSmall")`, so
     // a faster 1024-bit test key is not an option here.
@@ -55,8 +55,8 @@ fn generate_test_key() -> TestKey {
 }
 
 fn jwk_for(public: &RsaPublicKey, kid: &str) -> serde_json::Value {
-    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.n().to_bytes_be());
-    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.e().to_bytes_be());
+    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.n_bytes());
+    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.e_bytes());
     json!({
         "kty": "RSA",
         "alg": "RS256",
