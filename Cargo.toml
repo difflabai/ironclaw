@@ -106,7 +106,7 @@ hex = "0.4"
 url = "2"
 toml = "1.1"
 zip = { workspace = true }
-libsql = { version = "0.9", default-features = false, features = ["core", "replication", "remote", "tls"] }
+libsql = { version = "0.9", default-features = false, features = ["core", "remote", "tls"] }
 # `test-support` exposes the witness-gated protocol-auth test seam and the
 # messaging conformance helpers used by the integration fixtures. Declared
 # explicitly because cfg(test) and sibling feature unification do not
@@ -133,7 +133,7 @@ hmac = "0.13"
 http-body-util = "0.1"
 tokio-test = "0.4"
 tracing-test = "0.2"
-testcontainers-modules = { version = "0.12", features = ["postgres"] }
+testcontainers-modules = { version = "0.15", features = ["postgres"] }
 pretty_assertions = "1"
 tempfile = "3"
 insta = { version = "1.46.3", features = ["yaml"] }

@@ -600,9 +600,9 @@ async fn real_docker_resolves_a_live_container_on_the_egress_network() {
     // image.
     use futures_util::StreamExt as _;
     let mut pull_stream = docker.create_image(
-        Some(bollard::image::CreateImageOptions {
-            from_image: "busybox",
-            tag: "1.36",
+        Some(bollard::query_parameters::CreateImageOptions {
+            from_image: Some("busybox".to_owned()),
+            tag: Some("1.36".to_owned()),
             ..Default::default()
         }),
         None,
@@ -613,9 +613,9 @@ async fn real_docker_resolves_a_live_container_on_the_egress_network() {
     }
 
     docker
-        .create_network(bollard::network::CreateNetworkOptions {
+        .create_network(bollard::models::NetworkCreateRequest {
             name: network_name.clone(),
-            internal: true,
+            internal: Some(true),
             ..Default::default()
         })
         .await
@@ -633,11 +633,12 @@ async fn real_docker_resolves_a_live_container_on_the_egress_network() {
     );
     let created = docker
         .create_container(
-            Some(bollard::container::CreateContainerOptions {
-                name: container_name.clone(),
-                platform: None,
-            }),
-            bollard::container::Config {
+            Some(
+                bollard::query_parameters::CreateContainerOptionsBuilder::default()
+                    .name(&container_name)
+                    .build(),
+            ),
+            bollard::models::ContainerCreateBody {
                 image: Some("busybox:1.36".to_string()),
                 cmd: Some(vec!["sleep".to_string(), "60".to_string()]),
                 labels: Some(create_labels),
@@ -654,7 +655,7 @@ async fn real_docker_resolves_a_live_container_on_the_egress_network() {
     docker
         .start_container(
             &created.id,
-            None::<bollard::container::StartContainerOptions<String>>,
+            None::<bollard::query_parameters::StartContainerOptions>,
         )
         .await
         .expect("test container start succeeds");
@@ -662,7 +663,7 @@ async fn real_docker_resolves_a_live_container_on_the_egress_network() {
     let inspected = docker
         .inspect_container(
             &created.id,
-            None::<bollard::container::InspectContainerOptions>,
+            None::<bollard::query_parameters::InspectContainerOptions>,
         )
         .await
         .expect("test container inspect succeeds");
@@ -684,7 +685,7 @@ async fn real_docker_resolves_a_live_container_on_the_egress_network() {
     let _ = docker
         .remove_container(
             &created.id,
-            Some(bollard::container::RemoveContainerOptions {
+            Some(bollard::query_parameters::RemoveContainerOptions {
                 force: true,
                 ..Default::default()
             }),

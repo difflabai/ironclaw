@@ -52,7 +52,6 @@ ironclaw_filesystem = { path = "../../substrates/ironclaw_filesystem", version =
 # libSQL-backed store.
 libsql = { version = "0.9", default-features = false, features = [
     "core",
-    "replication",
     "remote",
     "tls",
 ] }

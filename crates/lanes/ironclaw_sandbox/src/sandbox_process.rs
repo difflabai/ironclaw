@@ -13,11 +13,12 @@ use std::{
 use async_trait::async_trait;
 use bollard::{
     Docker,
-    container::{
-        Config, CreateContainerOptions, LogOutput, LogsOptions, RemoveContainerOptions,
-        StartContainerOptions, WaitContainerOptions,
+    container::LogOutput,
+    models::{ContainerCreateBody, HostConfig, HostConfigLogConfig},
+    query_parameters::{
+        CreateContainerOptionsBuilder, LogsOptions, RemoveContainerOptions, StartContainerOptions,
+        WaitContainerOptions,
     },
-    models::{HostConfig, HostConfigLogConfig},
 };
 use futures_util::StreamExt;
 use ironclaw_host_api::resource::ResourceScope;
@@ -352,10 +353,11 @@ impl RebornScopedSandboxCommandTransport {
         let created = self
             .docker
             .create_container(
-                Some(CreateContainerOptions {
-                    name: container_name.clone(),
-                    platform: None,
-                }),
+                Some(
+                    CreateContainerOptionsBuilder::default()
+                        .name(&container_name)
+                        .build(),
+                ),
                 launch,
             )
             .await
@@ -369,7 +371,7 @@ impl RebornScopedSandboxCommandTransport {
 
         let result = async {
             self.docker
-                .start_container(&container_id, None::<StartContainerOptions<String>>)
+                .start_container(&container_id, None::<StartContainerOptions>)
                 .await
                 .map_err(|error| {
                     RuntimeProcessError::ExecutionFailed(format!(
@@ -415,7 +417,7 @@ impl RebornScopedSandboxCommandTransport {
         request: CommandExecutionRequest,
         workspace: &Path,
         workdir: ContainerWorkdir,
-    ) -> Result<Config<String>, RuntimeProcessError> {
+    ) -> Result<ContainerCreateBody, RuntimeProcessError> {
         let env = self.config.command_env(request.extra_env)?;
         let container_user = self
             .config
@@ -455,7 +457,7 @@ impl RebornScopedSandboxCommandTransport {
             ),
             ..Default::default()
         };
-        Ok(Config {
+        Ok(ContainerCreateBody {
             image: Some(self.config.image.clone()),
             cmd: Some(vec!["sh".to_string(), "-c".to_string(), request.command]),
             working_dir: Some(workdir.into_string()),
@@ -502,12 +504,12 @@ async fn wait_for_container(
     let mut stream = docker.wait_container(
         container_id,
         Some(WaitContainerOptions {
-            condition: "not-running",
+            condition: "not-running".to_owned(),
         }),
     );
     match stream.next().await {
         Some(Ok(result)) => Ok(result.status_code),
-        // Bollard 0.18 represents every positive container exit status as a
+        // Bollard represents every positive container exit status as a
         // `DockerContainerWaitError`. That is command evidence, not a Docker
         // transport failure; preserve the status so callers can inspect the
         // command's bounded stdout/stderr like any other sandbox result.
@@ -528,7 +530,7 @@ async fn collect_logs(
 ) -> Result<String, RuntimeProcessError> {
     let mut stream = docker.logs(
         container_id,
-        Some(LogsOptions::<String> {
+        Some(LogsOptions {
             stdout: true,
             stderr: true,
             follow: false,
