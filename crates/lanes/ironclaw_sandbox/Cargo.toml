@@ -10,7 +10,7 @@ layer = "runtimes"
 [dependencies]
 # The Docker/CA cone lives here and nowhere else — keeping it out of the kernel
 # is the reason this crate exists (PROPOSAL §6.6.4).
-bollard = "0.18"
+bollard = "0.20.2"
 rcgen = "0.14"
 libc = "0.2"
 time = { version = "0.3", default-features = false }

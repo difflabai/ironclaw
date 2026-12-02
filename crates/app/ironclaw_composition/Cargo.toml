@@ -103,7 +103,7 @@ ironclaw_turns = { path = "../../kernel/ironclaw_turns" }
 nix = { version = "0.31", default-features = false, features = ["process"] }
 # WebUI v2 route surface + static SPA bundle merged up into
 # `ironclaw_webui`; no longer a composition dependency.
-libsql = { version = "0.9", default-features = false, features = ["core", "replication", "remote", "tls"] }
+libsql = { version = "0.9", default-features = false, features = ["core", "remote", "tls"] }
 libc = "0.2"
 # axum + tower middleware stack used by the `webui_serve` module. Each
 # entry is feature-gated so non-beta builds carry no HTTP surface code.
@@ -180,7 +180,7 @@ rust_decimal = { version = "1", features = ["serde", "serde-with-str"] }
 rust_decimal_macros = "1"
 sha2 = "0.11"
 tempfile = "3"
-testcontainers-modules = { version = "0.12", features = ["postgres"] }
+testcontainers-modules = { version = "0.15", features = ["postgres"] }
 tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "time"] }
 # Real WebSocket client for the v2 stream-events-ws caller-level test.
 # Oneshot via `tower::ServiceExt::oneshot` cannot complete a true WS
