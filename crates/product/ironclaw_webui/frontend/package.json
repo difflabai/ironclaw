@@ -26,7 +26,7 @@
   "dependencies": {
     "@hot-labs/near-connect": "0.11.4",
     "@tanstack/react-query": "5.87.4",
-    "dompurify": "3.4.17",
+    "dompurify": "3.5.1",
     "event-source-plus": "0.1.15",
     "gemoji": "8.0.0",
     "highlight.js": "11.11.1",
@@ -36,7 +36,7 @@
     "react-dom": "19.2.8",
     "react-hook-form": "7.62.0",
     "react-hot-toast": "2.6.0",
-    "react-router": "8.3.0",
+    "react-router": "8.5.4",
     "remark-gemoji": "8.0.0",
     "streamdown": "2.5.0"
   },
@@ -47,7 +47,7 @@
     "@types/react": "19.2.17",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "6.0.3",
-    "happy-dom": "20.11.1",
+    "happy-dom": "21.0.4",
     "jsdom": "29.1.1",
     "tailwindcss": "4.3.2",
     "typescript": "6.0.3",
