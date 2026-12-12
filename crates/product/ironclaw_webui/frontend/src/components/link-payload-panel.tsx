@@ -1,6 +1,6 @@
-import QRCode from "qrcode";
 import React from "react";
 import { Button } from "../design-system/button";
+import { encodeQr } from "../lib/encode-qr";
 
 const COUNTDOWN_INTERVAL_MS = 1000;
 const COPIED_RESET_MS = 1500;
@@ -78,7 +78,10 @@ export function LinkPayloadPanel({
   isRenewing = false,
   onExpire = null,
 }: LinkPayloadPanelProps) {
-  const [qrDataUrl, setQrDataUrl] = React.useState("");
+  const [qr, setQr] = React.useState<{ payload: string; dataUrl: string } | null>(null);
+  // A changed payload can render before the effect has run. Never show the
+  // previous code alongside a new link while its image is being generated.
+  const qrDataUrl = showQr && qr?.payload === payload ? qr.dataUrl : "";
   const [now, setNow] = React.useState(() => Date.now());
   const [copied, setCopied] = React.useState(false);
   const copiedTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -90,17 +93,17 @@ export function LinkPayloadPanel({
   // Render the payload as a QR data URL; a rotated payload re-renders it.
   React.useEffect(() => {
     if (!payload || !showQr) {
-      setQrDataUrl("");
+      setQr(null);
       return undefined;
     }
     let cancelled = false;
-    Promise.resolve(QRCode.toDataURL(payload))
+    encodeQr(payload)
       .then((dataUrl) => {
-        if (!cancelled) setQrDataUrl(dataUrl);
+        if (!cancelled) setQr({ payload, dataUrl });
       })
       .catch(() => {
         // The code and the open affordance remain usable without the QR.
-        if (!cancelled) setQrDataUrl("");
+        if (!cancelled) setQr(null);
       });
     return () => {
       cancelled = true;

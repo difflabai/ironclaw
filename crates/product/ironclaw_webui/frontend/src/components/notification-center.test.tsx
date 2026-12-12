@@ -25,15 +25,15 @@ async function openPanel(container: HTMLElement) {
 }
 
 async function waitForPanel() {
-  // The dynamic import resolves over several turns of the microtask queue, so
-  // settle until the panel is actually mounted rather than guessing a count.
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (document.querySelector("[data-testid='notification-panel']")) return;
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-  }
-  assert.fail("the lazy notification panel did not mount");
+  // The initial import can include a cold transform. Bound the wait by
+  // elapsed time and keep flushing React until the actual panel mounts.
+  await vi.waitFor(async () => {
+    await act(async () => {});
+    assert.ok(
+      document.querySelector("[data-testid='notification-panel']"),
+      "the lazy notification panel did not mount",
+    );
+  }, { timeout: 3000, interval: 10 });
 }
 
 afterEach(() => {
