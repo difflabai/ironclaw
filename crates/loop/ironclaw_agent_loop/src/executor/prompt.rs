@@ -397,7 +397,7 @@ impl<'a> PromptPlanningPipeline<'a> {
             .ctx
             .host
             .current_visible_capabilities()
-            .map_err(&map_capability_error)?
+            .map_err(map_capability_error)?
         {
             Some(surface) => surface,
             None => self
