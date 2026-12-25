@@ -16,8 +16,8 @@ use std::{
 use async_trait::async_trait;
 use bollard::{
     Docker,
-    container::Config,
-    models::{HostConfig, HostConfigLogConfig},
+    models::{ContainerCreateBody, HostConfig, HostConfigLogConfig},
+    query_parameters::InspectImageOptions,
 };
 use fs2::FileExt;
 use ironclaw_host_api::{
@@ -643,7 +643,7 @@ impl RebornScopedSandboxCommandTransport {
 
     async fn resolve_worker_image(&self) -> Result<String, RuntimeProcessError> {
         self.docker
-            .inspect_image(&self.config.image)
+            .inspect_image(&self.config.image, None::<InspectImageOptions>)
             .await
             .map_err(|error| {
                 RuntimeProcessError::ExecutionFailed(format!(
@@ -713,7 +713,7 @@ impl RebornScopedSandboxCommandTransport {
             tmpfs: Some(tmpfs),
             ..Default::default()
         };
-        let config = Config {
+        let config = ContainerCreateBody {
             image: Some(resolved_image.to_string()),
             working_dir: Some(CONTAINER_WORKSPACE_ROOT.to_string()),
             env: Some(env),

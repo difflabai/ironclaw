@@ -54,7 +54,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bollard::{Docker, container::ListContainersOptions, models::ContainerSummary};
+use bollard::{Docker, models::ContainerSummary, query_parameters::ListContainersOptions};
 use ironclaw_host_api::ids::{TenantId, UserId};
 
 use ironclaw_host_api::process::RuntimeProcessError;
@@ -100,7 +100,7 @@ impl NetworkContainerLookup for Docker {
             // containers here is a correctness narrowing, not just an
             // optimization.
             all: false,
-            filters,
+            filters: Some(filters),
             ..Default::default()
         }))
         .await
