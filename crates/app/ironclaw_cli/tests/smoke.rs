@@ -614,7 +614,7 @@ fn release_ci_compiles_reborn_for_all_supported_targets() {
         );
     }
     assert!(
-        dist_build_setup.contains("actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8")
+        dist_build_setup.contains("actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce")
             && dist_build_setup.contains("node-version: 22")
             && dist_build_setup.contains("corepack enable pnpm")
             && release_workflow.contains("Install Node.js for the embedded WebUI")
