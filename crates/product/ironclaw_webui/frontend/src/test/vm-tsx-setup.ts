@@ -1,5 +1,5 @@
 import vm from "node:vm";
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 
 const originalRunInNewContext = vm.runInNewContext;
 
