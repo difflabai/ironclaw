@@ -6,21 +6,21 @@
   "license": "MIT OR Apache-2.0",
   "private": true,
   "dependencies": {
-    "@remotion/cli": "4.0.499",
-    "@remotion/tailwind-v4": "4.0.499",
-    "@remotion/transitions": "4.0.499",
-    "react": "19.2.3",
-    "react-dom": "19.2.3",
-    "remotion": "4.0.499",
-    "tailwindcss": "4.0.0"
+    "@remotion/cli": "4.0.550",
+    "@remotion/tailwind-v4": "4.0.550",
+    "@remotion/transitions": "4.0.550",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.550",
+    "tailwindcss": "4.3.5"
   },
   "devDependencies": {
-    "@remotion/eslint-config-flat": "4.0.499",
-    "@types/react": "19.2.7",
-    "@types/web": "0.0.166",
-    "eslint": "9.19.0",
-    "prettier": "3.8.1",
-    "typescript": "5.7.3"
+    "@remotion/eslint-config-flat": "4.0.550",
+    "@types/react": "19.3.4",
+    "@types/web": "0.0.369",
+    "eslint": "10.17.0",
+    "prettier": "3.10.3",
+    "typescript": "5.9.3"
   },
   "scripts": {
     "dev": "remotion studio",
@@ -32,22 +32,6 @@
     "*.css"
   ],
   "overrides": {
-    "@eslint/plugin-kit": "0.3.4",
-    "@humanfs/node": "0.16.8",
-    "baseline-browser-mapping": "2.11.0",
-    "brace-expansion@1": "1.1.21",
-    "brace-expansion@2": "2.1.7",
-    "browserslist": "4.28.7",
-    "esbuild": "^0.28.1",
-    "fast-uri": "3.1.9",
-    "js-yaml": "4.3.3",
-    "nanoid": "3.3.18",
-    "postcss-selector-parser": "7.1.6",
-    "source-map-js": "1.2.2",
-    "ws": "^8.23.2",
-    "cross-spawn": "7.1.2",
-    "minimatch@9": "11.0.12",
-    "terser": "5.51.4",
-    "zod": "4.6.7"
+    "semver": "^7.8.6"
   }
 }
