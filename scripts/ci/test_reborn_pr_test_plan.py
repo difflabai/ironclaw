@@ -2525,9 +2525,9 @@ class RebornPrTestPlanTests(unittest.TestCase):
             "  reborn-integration-coverage:", 1
         )[1].split("  coverage-report:", 1)[0]
         self.assertIn("CARGO_PACKAGES:", crate_job)
-        self.assertIn("cargo-nextest@0.9.143", crate_job)
+        self.assertIn("cargo-nextest@0.9.154", crate_job)
         self.assertIn(
-            "taiki-e/install-action@62b0f2dec647a8e604c6a0fda0e38530180dce20",
+            "taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39",
             crate_job,
         )
         self.assertIn("cargo nextest run --profile ci", crate_job)
@@ -2560,7 +2560,7 @@ class RebornPrTestPlanTests(unittest.TestCase):
             "timeout-minutes: ${{ github.event_name == 'push' && 120 || 300 }}",
             integration_job,
         )
-        self.assertIn("cargo-nextest@0.9.143", integration_job)
+        self.assertIn("cargo-nextest@0.9.154", integration_job)
         self.assertNotIn("setup-sccache-dist", integration_job)
         self.assertIn("github.event.merge_group.base_sha", workflow)
         self.assertIn(
