@@ -13,9 +13,9 @@
 #   preview, or hosted-single-tenant-volume-sandboxed-railway for the explicit
 #   Railway Sandbox preview described in docs/internal/reborn/railway-sandbox-operator.md.
 
-FROM node:22.23.1-bookworm-slim@sha256:813a7480f28fdadac1f7f5c824bcdad435b5bc1322a5968bbbdef8d058f9dff4 AS node_toolchain
+FROM node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS node_toolchain
 
-FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 AS railway_cli
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS railway_cli
 
 ARG TARGETARCH
 ARG RAILWAY_CLI_VERSION=5.30.4
@@ -61,7 +61,7 @@ RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && npm --version \
     && corepack --version \
     && corepack enable pnpm \
-    && cargo install --locked cargo-chef@0.1.77
+    && cargo install --locked cargo-chef@0.1.78
 
 FROM chef AS planner
 
@@ -111,7 +111,7 @@ RUN cargo build \
     --package ironclaw \
     --bin ironclaw
 
-FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 RUN apt-get -o Acquire::Retries=3 update \
     && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
