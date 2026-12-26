@@ -902,7 +902,7 @@ impl RecoverableFailureLlm {
     fn consume_scheduled_failure(&self) -> bool {
         if self
             .successful_calls_remaining
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()
@@ -910,7 +910,7 @@ impl RecoverableFailureLlm {
             return false;
         }
         self.failures_remaining
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()

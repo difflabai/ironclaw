@@ -16,4 +16,4 @@ name = "ironclaw-silk-decoder"
 path = "src/main.rs"
 
 [dependencies]
-silk-codec = "0.2.0"
+silk-codec = "0.4.1"

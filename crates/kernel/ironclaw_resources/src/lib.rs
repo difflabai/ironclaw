@@ -1211,24 +1211,22 @@ fn normalize_parent_dir_sync_result(result: std::io::Result<()>) -> Result<(), R
 }
 
 fn is_unsupported_parent_dir_sync_error(error: &std::io::Error) -> bool {
-    if matches!(error.kind(), ErrorKind::Unsupported) {
-        return true;
-    }
+    matches!(error.kind(), ErrorKind::Unsupported) || platform_refuses_parent_dir_sync(error)
+}
 
-    #[cfg(windows)]
-    {
-        const ERROR_INVALID_FUNCTION: i32 = 1;
-        const ERROR_ACCESS_DENIED: i32 = 5;
-        if matches!(error.kind(), ErrorKind::PermissionDenied)
-            || matches!(
-                error.raw_os_error(),
-                Some(ERROR_INVALID_FUNCTION) | Some(ERROR_ACCESS_DENIED)
-            )
-        {
-            return true;
-        }
-    }
+#[cfg(windows)]
+fn platform_refuses_parent_dir_sync(error: &std::io::Error) -> bool {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    matches!(error.kind(), ErrorKind::PermissionDenied)
+        || matches!(
+            error.raw_os_error(),
+            Some(ERROR_INVALID_FUNCTION) | Some(ERROR_ACCESS_DENIED)
+        )
+}
 
+#[cfg(not(windows))]
+fn platform_refuses_parent_dir_sync(_error: &std::io::Error) -> bool {
     false
 }
 

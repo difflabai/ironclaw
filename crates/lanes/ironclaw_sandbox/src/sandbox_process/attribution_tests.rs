@@ -599,7 +599,7 @@ async fn real_docker_resolves_a_production_user_container() {
     let inspected = docker
         .inspect_container(
             &container_name,
-            None::<bollard::container::InspectContainerOptions>,
+            None::<bollard::query_parameters::InspectContainerOptions>,
         )
         .await
         .expect("production user container remains available for attribution");
@@ -620,7 +620,7 @@ async fn real_docker_resolves_a_production_user_container() {
     let _ = docker
         .remove_container(
             &container_name,
-            Some(bollard::container::RemoveContainerOptions {
+            Some(bollard::query_parameters::RemoveContainerOptions {
                 force: true,
                 ..Default::default()
             }),

@@ -249,6 +249,13 @@ pub fn extract_document_text_by_filename(
     Ok(Some(extracted.map_err(ExtractionError::not_extractable)?))
 }
 
+/// The entry's name for matching and error messages. A name that does not
+/// decode stays visible (with replacement characters) instead of being skipped,
+/// so an unreadable slide or sheet is still reported as rejected.
+fn lossy_entry_name<R: Read + ?Sized>(file: &zip::read::ZipFile<'_, R>) -> String {
+    String::from_utf8_lossy(file.name_raw()).into_owned()
+}
+
 /// Read a zip entry into a string with configurable decompressed size limits.
 fn bounded_read_zip_entry_with_limits<R: Read + ?Sized>(
     file: &mut zip::read::ZipFile<'_, R>,
@@ -257,7 +264,7 @@ fn bounded_read_zip_entry_with_limits<R: Read + ?Sized>(
     max_total: u64,
 ) -> Result<String, ZipEntryError> {
     let entry_size = file.size();
-    let entry_name = file.name().to_string();
+    let entry_name = lossy_entry_name(file);
 
     // Fast pre-check using declared header size (untrusted, but cheap reject)
     // against per-entry limit.
@@ -351,7 +358,7 @@ fn extract_pptx(data: &[u8]) -> Result<String, String> {
     let mut slide_names: Vec<String> = Vec::new();
     for i in 0..archive.len() {
         if let Ok(file) = archive.by_index(i) {
-            let name = file.name().to_string();
+            let name = lossy_entry_name(&file);
             if name.starts_with("ppt/slides/slide") && name.ends_with(".xml") {
                 slide_names.push(name);
             }
@@ -419,7 +426,7 @@ fn extract_xlsx(data: &[u8]) -> Result<String, String> {
     let mut sheet_names: Vec<String> = Vec::new();
     for i in 0..archive.len() {
         if let Ok(file) = archive.by_index(i) {
-            let name = file.name().to_string();
+            let name = lossy_entry_name(&file);
             if name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml") {
                 sheet_names.push(name);
             }
