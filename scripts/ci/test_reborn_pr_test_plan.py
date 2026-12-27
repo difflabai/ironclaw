@@ -1126,13 +1126,13 @@ class RebornPrTestPlanTests(unittest.TestCase):
             lane_runner,
         )
 
-    def test_selected_integration_lane_keeps_msrv_override(self) -> None:
+    def test_selected_integration_lane_requires_locked_dependencies(self) -> None:
         lane_runner = (
             ROOT / "scripts/ci/reborn-coverage-lane-run.sh"
         ).read_text(encoding="utf-8")
         self.assertIn(
             'cargo test -p ironclaw_integration_tests "${test_args[@]}" '
-            "\\\n    --no-fail-fast --ignore-rust-version -- --nocapture",
+            "\\\n    --no-fail-fast --locked -- --nocapture",
             lane_runner,
         )
         local_ratchet = (
@@ -1162,6 +1162,25 @@ class RebornPrTestPlanTests(unittest.TestCase):
         # repo-root build input pointed at it.
         with self.assertRaisesRegex(ValueError, "unclassified pull-request path"):
             self.plan("pull_request", ["Makefile"])
+
+    def test_vendored_dependency_widens_to_exhaustive_plan(self) -> None:
+        for path in (
+            "vendor/rustls-webpki-legacy/src/verify_cert.rs",
+            "vendor/PATCHES.md",
+        ):
+            for event in ("pull_request", "merge_group"):
+                with self.subTest(path=path, event=event):
+                    plan = self.plan(event, [path])
+                    self.assertEqual(plan["mode"], "full")
+                    self.assertEqual(plan["affected_packages"], self.canonical)
+                    self.assertEqual(plan["root_partitions"], [0, 1, 2, 3])
+                    self.assertEqual(plan["integration_lanes"], [0, 1, 2, 3, "groups"])
+                    self.assertTrue(plan["run_sandbox_docker"])
+                    self.assertIn("vendored production dependency changed", plan["reasons"][0])
+
+        # A known broad dependency change must not hide unknown inputs.
+        with self.assertRaisesRegex(ValueError, "unclassified pull-request path"):
+            self.plan("pull_request", ["vendor/PATCHES.md", "Makefile"])
 
     def test_nextest_config_widens_to_exhaustive_plan(self) -> None:
         """`.config/nextest.toml` is runner config every test lane reads.
@@ -2525,9 +2544,9 @@ class RebornPrTestPlanTests(unittest.TestCase):
             "  reborn-integration-coverage:", 1
         )[1].split("  coverage-report:", 1)[0]
         self.assertIn("CARGO_PACKAGES:", crate_job)
-        self.assertIn("cargo-nextest@0.9.143", crate_job)
+        self.assertIn("cargo-nextest@0.9.154", crate_job)
         self.assertIn(
-            "taiki-e/install-action@62b0f2dec647a8e604c6a0fda0e38530180dce20",
+            "taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39",
             crate_job,
         )
         self.assertIn("cargo nextest run --profile ci", crate_job)
@@ -2560,7 +2579,7 @@ class RebornPrTestPlanTests(unittest.TestCase):
             "timeout-minutes: ${{ github.event_name == 'push' && 120 || 300 }}",
             integration_job,
         )
-        self.assertIn("cargo-nextest@0.9.143", integration_job)
+        self.assertIn("cargo-nextest@0.9.154", integration_job)
         self.assertNotIn("setup-sccache-dist", integration_job)
         self.assertIn("github.event.merge_group.base_sha", workflow)
         self.assertIn(

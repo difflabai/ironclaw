@@ -2888,33 +2888,40 @@ async fn static_i18n_module_guards_locale_race_and_clears_failed_pack_cache() {
     // the deferred JS/e2e scaffold.
     let body = served_bundled_javascript().await;
     let loader_segment = bundle_segment(&body, "ironclaw_language", "createContext({lang:");
-    // End the provider segment on the next literal from the i18n module itself
-    // (the `AVAILABLE_LANGUAGES` table that follows the provider) rather than on
-    // an unrelated vendor symbol. `served_bundled_javascript` concatenates every
-    // chunk, so a marker owned by another module made this segment's extent a
-    // function of Rollup's chunk boundaries: a split that merely moved
-    // react-query into the entry chunk deleted the end marker and failed this
-    // i18n guard with no i18n change. String literals survive minification, so
-    // this stays a stable same-module delimiter.
-    let provider_segment = bundle_segment(&body, "createContext({lang:", "Português (Brasil)");
+    // The provider body is located from the inside out, by the one statement
+    // only it contains: the `document.documentElement.lang` write. The bundler
+    // may leave the component next to its module or inline it into the single
+    // `<I18nProvider>` call in the entry, so neither a neighbouring declaration
+    // nor another module's symbol is a stable delimiter. Property names survive
+    // minification.
+    let lang_write = body
+        .find("document.documentElement.lang=")
+        .expect("bundle should contain the i18n provider's document language write");
+    let provider_start = body[..lang_write]
+        .rfind(".useState(()=>")
+        .expect("i18n provider must hold the loaded pack in lazily initialised state");
+    let provider_segment = bundle_segment(&body[provider_start..], ".useState(()=>", ".Provider,{");
 
     assert!(
-        provider_segment.contains(".useState(()=>")
-            && provider_segment.contains("||null")
-            && provider_segment.contains(".useRef("),
+        provider_segment.contains("||null") && provider_segment.contains(".useRef("),
         "i18n provider must track the latest requested language in a ref",
     );
-    assert!(
-        provider_segment.contains(".current="),
+    // Minifiers write a comparison as `===` or `!==`; neither is an assignment.
+    let ref_comparisons = provider_segment.matches(".current===").count()
+        + provider_segment.matches(".current!==").count();
+    assert_eq!(
+        provider_segment.matches(".current=").count()
+            - provider_segment.matches(".current===").count(),
+        1,
         "setLang must stamp the requested language before awaiting the pack",
     );
     assert!(
         loader_segment.contains("Promise.resolve(null)"),
         "a resolved pack load must only commit when the pack is available and still the latest request",
     );
-    assert!(
-        provider_segment.contains(".current!=="),
-        "a resolved pack load must be ignored after a newer language request",
+    assert_eq!(
+        ref_comparisons, 2,
+        "a resolved pack load must be ignored after a newer language request, in setLang and in the initial load",
     );
     assert_eq!(
         loader_segment.matches("delete ").count(),

@@ -24,7 +24,7 @@ use ironclaw_webui::{OidcAuthenticator, OidcAuthenticatorConfig};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use rsa::pkcs8::{EncodePrivateKey, LineEnding};
 use rsa::traits::PublicKeyParts;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use serde_json::json;
 
 const TEST_ISSUER: &str = "https://issuer.test";
@@ -34,29 +34,29 @@ const ROTATED_KID: &str = "test-key-2";
 
 struct TestKey {
     private_pem: String,
-    public: RsaPublicKey,
+    public: PublicKey,
 }
 
 fn generate_test_key() -> TestKey {
-    let mut rng = rand_core::OsRng;
+    let mut rng = rand::rng();
     // 2048-bit is required, not just preferred: `jsonwebtoken` rejects
     // smaller RSA keys at sign time with `InvalidRsaKey("TooSmall")`, so
     // a faster 1024-bit test key is not an option here.
-    let private = RsaPrivateKey::new(&mut rng, 2048).expect("rsa gen");
+    let private = PrivateKey::new(&mut rng, 2048).expect("rsa gen");
     let pem = private
         .to_pkcs8_pem(LineEnding::LF)
         .expect("pkcs8 pem")
         .to_string();
-    let public = RsaPublicKey::from(&private);
+    let public = PublicKey::from(&private);
     TestKey {
         private_pem: pem,
         public,
     }
 }
 
-fn jwk_for(public: &RsaPublicKey, kid: &str) -> serde_json::Value {
-    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.n().to_bytes_be());
-    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.e().to_bytes_be());
+fn jwk_for(public: &PublicKey, kid: &str) -> serde_json::Value {
+    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.n_bytes());
+    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.e_bytes());
     json!({
         "kty": "RSA",
         "alg": "RS256",
@@ -436,7 +436,7 @@ fn sign_hs256_token(kid: &str, issuer: &str, audience: &str) -> String {
     encode(
         &header,
         &claims,
-        &EncodingKey::from_secret(b"attacker-chosen-secret"),
+        &EncodingKey::from_secret(b"attacker-chosen-secret").expect("hmac key"),
     )
     .expect("sign hs256")
 }

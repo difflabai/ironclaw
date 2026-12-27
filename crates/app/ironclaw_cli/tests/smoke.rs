@@ -338,6 +338,16 @@ fn dockerfile_reborn_builds_without_backend_feature_flags() {
         std::fs::read_to_string(workspace_root().join("Dockerfile")).expect("Dockerfile");
 
     assert_no_removed_backend_cargo_features(&dockerfile, "Dockerfile");
+    let chef_stage = dockerfile
+        .split_once(" AS chef\n")
+        .and_then(|(_, tail)| tail.split_once("FROM chef AS planner"))
+        .map(|(stage, _)| stage)
+        .expect("Dockerfile should share its chef stage with the planner");
+    assert!(
+        chef_stage.contains("COPY vendor/rustls-webpki-legacy/ vendor/rustls-webpki-legacy/")
+            && dockerfile.contains("FROM chef AS deps"),
+        "The planner and dependency build must inherit the verifier path patch"
+    );
     assert!(
         dockerfile.contains("--bin ironclaw")
             && dockerfile
@@ -614,7 +624,7 @@ fn release_ci_compiles_reborn_for_all_supported_targets() {
         );
     }
     assert!(
-        dist_build_setup.contains("actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8")
+        dist_build_setup.contains("actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce")
             && dist_build_setup.contains("node-version: 22")
             && dist_build_setup.contains("corepack enable pnpm")
             && release_workflow.contains("Install Node.js for the embedded WebUI")

@@ -10,15 +10,14 @@ use super::{
 };
 use bollard::{
     Docker,
-    container::{
-        Config, CreateContainerOptions, InspectContainerOptions, ListContainersOptions,
-        LogsOptions, RemoveContainerOptions, RestartContainerOptions, StartContainerOptions,
+    models::{
+        ContainerCreateBody, HealthConfig, HealthStatusEnum, HostConfig, HostConfigLogConfig,
+        NetworkConnectRequest, NetworkCreateRequest, NetworkDisconnectRequest,
     },
-    image::CreateImageOptions,
-    models::{HealthConfig, HealthStatusEnum, HostConfig, HostConfigLogConfig},
-    network::{
-        ConnectNetworkOptions, CreateNetworkOptions, DisconnectNetworkOptions,
-        InspectNetworkOptions, ListNetworksOptions,
+    query_parameters::{
+        CreateContainerOptions, CreateImageOptions, InspectContainerOptions, InspectImageOptions,
+        InspectNetworkOptions, ListContainersOptions, ListNetworksOptions, LogsOptions,
+        RemoveContainerOptions, RestartContainerOptions, StartContainerOptions,
     },
 };
 use futures_util::StreamExt;
@@ -136,12 +135,15 @@ async fn resolve_proxy_image(
     docker: &Docker,
     configured_image: &str,
 ) -> Result<String, RuntimeProcessError> {
-    match docker.inspect_image(configured_image).await {
+    match docker
+        .inspect_image(configured_image, None::<InspectImageOptions>)
+        .await
+    {
         Ok(inspected) => immutable_image_id(inspected.id),
         Err(error) if docker_status(&error) == Some(404) => {
             let mut pull = docker.create_image(
                 Some(CreateImageOptions {
-                    from_image: configured_image,
+                    from_image: Some(configured_image.to_string()),
                     ..Default::default()
                 }),
                 None,
@@ -155,7 +157,7 @@ async fn resolve_proxy_image(
                 })?;
             }
             let inspected = docker
-                .inspect_image(configured_image)
+                .inspect_image(configured_image, None::<InspectImageOptions>)
                 .await
                 .map_err(|error| {
                     RuntimeProcessError::ExecutionFailed(format!(
@@ -635,7 +637,7 @@ impl ManagedEgressRuntime {
             proxy_material_root,
             PROXY_MATERIAL_ROOT,
         )?];
-        let config = Config {
+        let config = ContainerCreateBody {
             image: Some(self.proxy_image.clone()),
             entrypoint: Some(vec!["/bin/sh".to_string(), "-c".to_string()]),
             // The host writes this config after start (the bound address is
@@ -705,8 +707,8 @@ impl ManagedEgressRuntime {
         docker
             .create_container(
                 Some(CreateContainerOptions {
-                    name: proxy_name.to_string(),
-                    platform: None,
+                    name: Some(proxy_name.to_string()),
+                    ..Default::default()
                 }),
                 config,
             )
@@ -719,9 +721,9 @@ impl ManagedEgressRuntime {
         if let Err(error) = docker
             .connect_network(
                 upstream_network_name,
-                ConnectNetworkOptions {
-                    container: proxy_name,
-                    endpoint_config: Default::default(),
+                NetworkConnectRequest {
+                    container: proxy_name.to_string(),
+                    endpoint_config: None,
                 },
             )
             .await
@@ -815,7 +817,7 @@ impl ManagedEgressRuntime {
         let proxies = docker
             .list_containers(Some(ListContainersOptions {
                 all: true,
-                filters: proxy_filters,
+                filters: Some(proxy_filters),
                 ..Default::default()
             }))
             .await
@@ -852,7 +854,7 @@ impl ManagedEgressRuntime {
         )]);
         let networks = docker
             .list_networks(Some(ListNetworksOptions {
-                filters: network_filters,
+                filters: Some(network_filters),
             }))
             .await
             .map_err(|error| {
@@ -888,7 +890,7 @@ impl ManagedEgressRuntime {
     ) -> Result<(), RuntimeProcessError> {
         let mut logs = docker.logs(
             container,
-            Some(LogsOptions::<String> {
+            Some(LogsOptions {
                 stdout: true,
                 stderr: true,
                 timestamps: true,
@@ -1054,9 +1056,9 @@ pub(super) async fn ensure_user_container_attached(
     docker
         .connect_network(
             &network_name,
-            ConnectNetworkOptions {
-                container: user_container_name,
-                endpoint_config: Default::default(),
+            NetworkConnectRequest {
+                container: user_container_name.to_string(),
+                endpoint_config: None,
             },
         )
         .await
@@ -1074,24 +1076,21 @@ async fn create_bridge_network(
     internal: bool,
 ) -> Result<(), RuntimeProcessError> {
     docker
-        .create_network(CreateNetworkOptions {
+        .create_network(NetworkCreateRequest {
             name: name.to_string(),
-            check_duplicate: true,
-            driver: "bridge".to_string(),
-            internal,
-            attachable: false,
-            ingress: false,
-            ipam: Default::default(),
-            enable_ipv6: false,
-            options: if internal {
+            driver: Some("bridge".to_string()),
+            internal: Some(internal),
+            attachable: Some(false),
+            ingress: Some(false),
+            enable_ipv6: Some(false),
+            options: internal.then(|| {
                 HashMap::from([(
                     ISOLATED_GATEWAY_OPTION.to_string(),
                     ISOLATED_GATEWAY_MODE.to_string(),
                 )])
-            } else {
-                HashMap::new()
-            },
-            labels,
+            }),
+            labels: Some(labels),
+            ..Default::default()
         })
         .await
         .map_err(network_create_error)?;
@@ -1120,7 +1119,7 @@ async fn managed_network_status(
     expected_internal: bool,
 ) -> Result<ManagedNetworkStatus, RuntimeProcessError> {
     match docker
-        .inspect_network(name, None::<InspectNetworkOptions<&str>>)
+        .inspect_network(name, None::<InspectNetworkOptions>)
         .await
     {
         Ok(network) => {
@@ -1228,7 +1227,13 @@ fn proxy_is_ready(inspected: &bollard::models::ContainerInspectResponse) -> bool
 
 async fn restart_proxy_container(docker: &Docker, name: &str) -> Result<(), RuntimeProcessError> {
     docker
-        .restart_container(name, Some(RestartContainerOptions { t: 10 }))
+        .restart_container(
+            name,
+            Some(RestartContainerOptions {
+                t: Some(10),
+                ..Default::default()
+            }),
+        )
         .await
         .map_err(|error| {
             RuntimeProcessError::ExecutionFailed(format!(
@@ -1276,11 +1281,12 @@ async fn remove_credential_material(
 
 async fn start_proxy_container(docker: &Docker, name: &str) -> Result<(), RuntimeProcessError> {
     docker
-        .start_container(name, None::<StartContainerOptions<String>>)
+        .start_container(name, None::<StartContainerOptions>)
         .await
         .map_err(|error| {
             RuntimeProcessError::ExecutionFailed(format!("sandbox proxy start failed: {error}"))
-        })
+        })?;
+    Ok(())
 }
 
 /// Bounded startup diagnostics for a proxy that never became healthy. Raw
@@ -1373,9 +1379,9 @@ async fn disconnect_container_if_attached(
     docker
         .disconnect_network(
             network_name,
-            DisconnectNetworkOptions {
-                container: container_name,
-                force: true,
+            NetworkDisconnectRequest {
+                container: container_name.to_string(),
+                force: Some(true),
             },
         )
         .await

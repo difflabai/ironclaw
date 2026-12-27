@@ -7,9 +7,9 @@
 //! via `TraceLlm` — a turn exercises model-profile resolution, request/tool-def
 //! assembly, and the retry/routing/circuit/cache decorators for real.
 //!
-//! `StorageMode { InMemory, LibSql }` — defaults to `InMemory`;
-//! `.storage(StorageMode::LibSql)` selects a real SQLite file in a
-//! per-`build()` `TempDir`. Both ride **one** `CompositeRootFilesystem` at
+//! Storage defaults to `InMemory`. Each `build()` creates a private SQLite
+//! file for `LibSql` or a temporary database container for `Postgres`.
+//! All three modes use one `CompositeRootFilesystem` at
 //! `/tenants/...` so thread history and turn state share the same backend.
 
 // Shared integration-test support: not every binary that mounts the
@@ -2725,7 +2725,9 @@ pub(crate) async fn start_postgres_testcontainer() -> HarnessResult<(
     >,
     String,
 )> {
-    use testcontainers_modules::testcontainers::{ImageExt, runners::AsyncRunner};
+    use testcontainers_modules::testcontainers::{
+        ImageExt, core::IntoContainerPort, runners::AsyncRunner,
+    };
 
     let image = testcontainers_modules::postgres::Postgres::default()
         .with_db_name("ironclaw_test")
@@ -2739,6 +2741,29 @@ pub(crate) async fn start_postgres_testcontainer() -> HarnessResult<(
             "-c",
             "shared_preload_libraries=pg_stat_statements",
         ]);
+    // Local tests use fixed fixture credentials. Ask Docker for a free
+    // loopback port instead of publishing Postgres on every interface.
+    // Keep the daemon's own routing for explicit remote and sidecar hosts.
+    let local_socket = std::env::var("DOCKER_HOST")
+        .map(|host| host.starts_with("unix://") || host.starts_with("npipe://"))
+        .unwrap_or(true);
+    let image = if local_socket && std::env::var_os("TESTCONTAINERS_HOST_OVERRIDE").is_none() {
+        image
+            .with_mapped_port(0, 5432.tcp())
+            .with_host_config_modifier(|config| {
+                let bindings = config
+                    .port_bindings
+                    .as_mut()
+                    .and_then(|ports| ports.get_mut("5432/tcp"))
+                    .and_then(Option::as_mut)
+                    .expect("explicit Postgres port mapping");
+                for binding in bindings {
+                    binding.host_ip = Some("127.0.0.1".into());
+                }
+            })
+    } else {
+        image
+    };
     let unavailable = |error: String| -> String {
         if std::env::var("CI").is_ok() {
             panic!("StorageMode::Postgres requires Docker in CI and provisioning failed: {error}");

@@ -191,13 +191,14 @@ no process, no MCP). Wire only what your scenario crosses.
 ### Storage
 
 `StorageMode` selects the durable backend mounted into the harness's
-`CompositeRootFilesystem`. Both modes use one composite at the production path
+`CompositeRootFilesystem`. All modes use one composite at the production path
 layout `/tenants/<tenant>/users/<user>/...`.
 
 | Mode | What it provides | Opt-in |
 |---|---|---|
 | `InMemory` (default) | Fast, no filesystem I/O; supports service re-instantiation. | Default — no builder call needed. |
 | `LibSql` | Real SQLite on a per-test `TempDir`; full SQL migrations + CAS. | `.storage(StorageMode::LibSql)` |
+| `Postgres` | Fresh PostgreSQL 16 test container with migrations. Local socket connections use a loopback port. Docker is required. | `.storage(StorageMode::Postgres)` |
 
 **`assert_reply_persists_after_reopen(text)`** — reopens the thread service over
 the same composite backend and asserts the reply survives. For `LibSql`: opens a
