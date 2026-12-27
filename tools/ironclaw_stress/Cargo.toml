@@ -18,7 +18,7 @@ layer = "app"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-deadpool-postgres = "0.14"
+deadpool-postgres = "0.15"
 ironclaw_filesystem = { path = "../../crates/substrates/ironclaw_filesystem", version = "0.1.0" }
 ironclaw_host_api = { path = "../../crates/contracts/ironclaw_host_api", version = "0.1.0" }
 ironclaw_llm = { path = "../../crates/domains/ironclaw_llm", version = "0.1.0", features = ["registry-provider-factory"] }
@@ -28,13 +28,13 @@ ironclaw_threads = { path = "../../crates/domains/ironclaw_threads", version = "
 ironclaw_loop_contracts = { path = "../../crates/contracts/ironclaw_loop_contracts" }
 ironclaw_turns = { path = "../../crates/kernel/ironclaw_turns", version = "0.1.0" }
 ironclaw_processes = { path = "../../crates/kernel/ironclaw_processes", version = "0.1.0" }
-libsql = { version = "0.9", default-features = false, features = ["core", "replication", "remote", "tls"] }
+libsql = { version = "0.10", default-features = false, features = ["core", "replication", "remote", "tls"] }
 libc = "0.2"
 rust_decimal = { version = "1", features = ["serde", "serde-with-str"] }
 rust_decimal_macros = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }

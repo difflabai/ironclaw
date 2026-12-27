@@ -68,7 +68,7 @@ if [[ "${collect_coverage}" == "true" ]]; then
   timeout --signal=INT --kill-after=30s "${test_timeout}" \
     cargo llvm-cov --branch --skip-functions --workspace test "${test_args[@]}" \
       --lcov --output-path "${output_lcov}" \
-      --ignore-rust-version -- --nocapture
+      --locked -- --nocapture
   echo "::endgroup::"
   exit 0
 fi
@@ -78,7 +78,7 @@ if command -v cargo-nextest >/dev/null 2>&1; then
   status=0
   timeout --signal=INT --kill-after=30s "${test_timeout}" \
     cargo nextest run --profile ci -p ironclaw_integration_tests "${test_args[@]}" \
-      --test-threads 4 --ignore-rust-version || status=$?
+      --test-threads 4 --locked || status=$?
   echo "::endgroup::"
   exit "${status}"
 fi
@@ -96,6 +96,6 @@ echo "::group::cargo test -p ironclaw_integration_tests ${test_args[*]}"
 status=0
 timeout --signal=INT --kill-after=30s "${local_timeout}" \
   cargo test -p ironclaw_integration_tests "${test_args[@]}" \
-    --no-fail-fast --ignore-rust-version -- --nocapture || status=$?
+    --no-fail-fast --locked -- --nocapture || status=$?
 echo "::endgroup::"
 exit "${status}"

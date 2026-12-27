@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 import type { VmModuleExports } from "./dynamic-test-types";
 
 export type { VmComponentProps, VmModuleExports } from "./dynamic-test-types";

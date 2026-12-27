@@ -146,7 +146,7 @@ curl --proto '=https' --tlsv1.2 -LsSf \
 <details>
   <summary>Build and install from source</summary>
 
-Source builds require Rust 1.96+ and Node.js 22+ with Corepack/pnpm.
+Source builds require Rust 1.98+ and Node.js 22+ with Corepack/pnpm.
 
 ```bash
 git clone https://github.com/nearai/ironclaw.git

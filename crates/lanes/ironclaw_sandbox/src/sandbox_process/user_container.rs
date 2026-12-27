@@ -6,12 +6,12 @@ use std::{
 
 use bollard::{
     Docker,
-    container::{
-        Config, CreateContainerOptions, InspectContainerOptions, ListContainersOptions,
+    exec::{CreateExecOptions, StartExecOptions, StartExecResults},
+    models::{ContainerCreateBody, ContainerInspectResponse, ContainerSummaryStateEnum},
+    query_parameters::{
+        CreateContainerOptions, InspectContainerOptions, ListContainersOptions,
         RemoveContainerOptions, StartContainerOptions, StopContainerOptions,
     },
-    exec::{CreateExecOptions, StartExecOptions, StartExecResults},
-    models::ContainerInspectResponse,
 };
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
@@ -33,12 +33,12 @@ use super::{
 pub(super) const LABEL_PREFIX: &str = super::registry::USER_CONTAINER_LABEL_PREFIX;
 const EXEC_HELPER: &str = "/usr/local/bin/ironclaw-exec";
 const HOST_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
-const CONTAINER_STOP_TIMEOUT_SECS: i64 = 10;
+const CONTAINER_STOP_TIMEOUT_SECS: i32 = 10;
 /// Mirrors the worker helper's hard maximum.
 const MAX_EXEC_TIMEOUT_SECS: u64 = 86_400;
 
 pub(super) struct UserContainerLaunch {
-    pub(super) config: Config<String>,
+    pub(super) config: ContainerCreateBody,
     pub(super) labels: HashMap<String, String>,
 }
 
@@ -187,8 +187,8 @@ pub(super) async fn ensure_user_container(
             .docker
             .create_container(
                 Some(CreateContainerOptions {
-                    name: name.clone(),
-                    platform: None,
+                    name: Some(name.clone()),
+                    ..Default::default()
                 }),
                 launch.config.clone(),
             )
@@ -432,11 +432,11 @@ async fn inspect_user_container(
 
 async fn start_user_container(docker: &Docker, name: &str) -> Result<(), RuntimeProcessError> {
     match docker
-        .start_container(name, None::<StartContainerOptions<String>>)
+        .start_container(name, None::<StartContainerOptions>)
         .await
     {
-        Ok(()) => Ok(()),
-        Err(error) if docker_status(&error) == Some(304) => Ok(()),
+        // Already running (HTTP 304) is a success result, not an error.
+        Ok(_) => Ok(()),
         Err(error) => Err(RuntimeProcessError::ExecutionFailed(format!(
             "sandbox container start failed: {error}"
         ))),
@@ -515,7 +515,7 @@ pub(super) async fn reconcile_labeled_user_containers(
     let containers = match docker
         .list_containers(Some(ListContainersOptions {
             all: true,
-            filters,
+            filters: Some(filters),
             ..Default::default()
         }))
         .await
@@ -573,7 +573,7 @@ async fn discovered_stopped_at(
     docker: &Docker,
     container: &bollard::models::ContainerSummary,
 ) -> Option<DateTime<Utc>> {
-    if container.state.as_deref() == Some("running") {
+    if container.state == Some(ContainerSummaryStateEnum::RUNNING) {
         return None;
     }
     let id = container.id.as_deref()?;
@@ -650,7 +650,8 @@ async fn sweep_idle_user_containers(
                     .stop_container(
                         &name,
                         Some(StopContainerOptions {
-                            t: CONTAINER_STOP_TIMEOUT_SECS,
+                            t: Some(CONTAINER_STOP_TIMEOUT_SECS),
+                            ..Default::default()
                         }),
                     )
                     .await

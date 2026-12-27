@@ -465,9 +465,9 @@ do
   fi
 done
 
-if ! grep -Fq -- '--test-threads 4 --ignore-rust-version' \
+if ! grep -Fq -- '--test-threads 4 --locked' \
   "${repo_root}/scripts/ci/reborn-coverage-lane-run.sh"; then
-  echo "integration batch runner lost bounded nextest or rust-version compatibility" >&2
+  echo "integration batch runner lost bounded nextest or locked resolution" >&2
   exit 1
 fi
 

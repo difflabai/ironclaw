@@ -2426,7 +2426,7 @@ impl RootFilesystem for DeletePauseBackend {
     ) -> Result<(), FilesystemError> {
         let pause_point = self
             .pause_point
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                 if current == Self::AFTER_DELETE {
                     Some(Self::NONE)
                 } else if current > Self::NONE {

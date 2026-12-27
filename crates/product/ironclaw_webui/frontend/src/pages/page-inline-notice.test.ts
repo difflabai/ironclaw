@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 import { test } from "vitest";
 
 const ALLOWED_NOTICE_TONES = new Set(["info", "success", "warning", "danger"]);

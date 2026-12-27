@@ -12,11 +12,10 @@ DEFAULT_PATHS = (
     pathlib.Path(".github/workflows/reborn-tests.yml"),
     pathlib.Path("scripts/ci/reborn-coverage-lane-run.sh"),
 )
-PINNED_BRANCH_TOOLCHAIN = "nightly-2025-11-01"
-COMPATIBILITY_FEATURES = (
-    "-Zcrate-attr=feature("
-    "array_windows,debug_closure_helpers,slice_as_array)"
-)
+PINNED_BRANCH_TOOLCHAIN = "nightly-2026-10-07"
+LLVM_VERSION = "23.1.3"
+CARGO_LLVM_COV_VERSION = "0.9.4"
+OBSOLETE_FLAGS = ("--ignore-rust-version", "RUSTC_BOOTSTRAP", "-Zcrate-attr=")
 
 
 def logical_lines(text: str) -> list[str]:
@@ -30,8 +29,7 @@ def main() -> int:
     paths = tuple(args.paths) or DEFAULT_PATHS
     exports: list[tuple[pathlib.Path, int, str]] = []
     toolchains: list[tuple[pathlib.Path, int, str]] = []
-    bootstraps: list[tuple[pathlib.Path, int]] = []
-    compatibility_flags: list[tuple[pathlib.Path, int]] = []
+    installers: list[tuple[pathlib.Path, int]] = []
     failures: list[str] = []
     for path in paths:
         if not path.is_file():
@@ -40,7 +38,7 @@ def main() -> int:
         source = path.read_text()
         if path.as_posix().endswith(".github/workflows/coverage.yml"):
             shipping_markers = (
-                "cargo build --ignore-rust-version -p ironclaw --bin ironclaw",
+                "cargo build --locked -p ironclaw --bin ironclaw",
                 "cargo llvm-cov clean --profraw-only",
                 'pytest "${reborn_e2e_tests[@]}"',
                 "profraw_count=$(find target/ -name '*.profraw'",
@@ -64,13 +62,17 @@ def main() -> int:
                 if toolchain != PINNED_BRANCH_TOOLCHAIN:
                     failures.append(
                         f"{path}:{line_number}: branch coverage must pin "
-                        f"{PINNED_BRANCH_TOOLCHAIN} (LLVM 21.1.3); newer LLVM "
-                        "versions crash on async generic branch mappings"
+                        f"{PINNED_BRANCH_TOOLCHAIN} (LLVM {LLVM_VERSION}) for "
+                        "Wasmtime and async generic branch mappings"
                     )
-            if stripped == 'RUSTC_BOOTSTRAP: "1"':
-                bootstraps.append((path, line_number))
-            if COMPATIBILITY_FEATURES in stripped:
-                compatibility_flags.append((path, line_number))
+            if stripped == f"tool: cargo-llvm-cov@{CARGO_LLVM_COV_VERSION}":
+                installers.append((path, line_number))
+            for flag in OBSOLETE_FLAGS:
+                if flag in stripped.split("#", 1)[0]:
+                    failures.append(
+                        f"{path}:{line_number}: remove obsolete compiler "
+                        f"workaround {flag} and enforce dependency MSRVs"
+                    )
             if (
                 "cargo llvm-cov" in line
                 and "--branch" in line
@@ -83,43 +85,34 @@ def main() -> int:
                         "--skip-functions because the gate consumes only line "
                         "and branch records"
                     )
-                test_position = line.find(" test ")
-                ignore_rust_version_position = line.find("--ignore-rust-version")
-                if (
-                    "llvm-cov report" not in line
-                    and (
-                        test_position < 0
-                        or ignore_rust_version_position < test_position
-                    )
-                ):
-                    failures.append(
-                        f"{path}:{line_number}: the pinned coverage compiler "
-                        "must pass --ignore-rust-version after the test "
-                        "subcommand"
-                    )
+                if "llvm-cov report" not in line:
+                    _, _, test_args = line.partition(" test ")
+                    cargo_args = test_args.partition(" -- ")[0].split()
+                    if "--locked" not in cargo_args:
+                        failures.append(
+                            f"{path}:{line_number}: branch coverage must pass "
+                            "--locked to the test subcommand"
+                        )
     if not exports:
         failures.append("no branch LCOV exports discovered")
+    if len(exports) != 4:
+        failures.append(f"expected 4 branch LCOV exports, found {len(exports)}")
     if len(toolchains) != 4:
         failures.append(
             f"expected 4 pinned branch coverage toolchains, found {len(toolchains)}"
         )
-    if len(bootstraps) != 4:
+    if len(installers) != 4:
         failures.append(
-            f"expected 4 coverage-only RUSTC_BOOTSTRAP envelopes, "
-            f"found {len(bootstraps)}"
-        )
-    if len(compatibility_flags) != 4:
-        failures.append(
-            f"expected 4 exact coverage compatibility feature sets, "
-            f"found {len(compatibility_flags)}; required {COMPATIBILITY_FEATURES}"
+            f"expected 4 cargo-llvm-cov@{CARGO_LLVM_COV_VERSION} installer inputs, "
+            f"found {len(installers)}"
         )
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1
     print(
         f"Reborn branch coverage export check passed "
-        f"({len(exports)} exports, {len(toolchains)} LLVM 21.1.3 toolchains, "
-        f"{len(compatibility_flags)} compatibility envelopes)"
+        f"({len(exports)} exports, {len(toolchains)} LLVM {LLVM_VERSION} toolchains, "
+        f"{len(installers)} cargo-llvm-cov {CARGO_LLVM_COV_VERSION} installs)"
     )
     return 0
 

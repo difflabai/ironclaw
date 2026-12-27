@@ -1,4 +1,4 @@
-use std::{collections::HashSet, io::Read, path::Path};
+use std::{borrow::Cow, collections::HashSet, io::Read, path::Path};
 
 use ironclaw_host_api::dispatch::RuntimeDispatchErrorKind;
 
@@ -21,6 +21,16 @@ pub(super) async fn extract_skill_bundle_blocking(
             }
             SkillManagementCapabilityError::new(RuntimeDispatchErrorKind::Backend)
         })?
+}
+
+/// An entry whose name does not decode has no path to install to, so it fails
+/// the bundle like a corrupt entry does.
+fn entry_name<R: Read>(
+    file: &zip::read::ZipFile<'_, R>,
+) -> Result<String, SkillManagementCapabilityError> {
+    file.name()
+        .map(Cow::into_owned)
+        .map_err(|_| SkillManagementCapabilityError::new(RuntimeDispatchErrorKind::OperationFailed))
 }
 
 pub(super) fn extract_skill_bundle(
@@ -48,7 +58,7 @@ pub(super) fn extract_skill_bundle(
                     RuntimeDispatchErrorKind::OutputTooLarge,
                 ));
             }
-            raw_paths.push(normalize_archive_path(Path::new(file.name()))?);
+            raw_paths.push(normalize_archive_path(Path::new(&entry_name(&file)?))?);
         }
     }
     let strip_root = strip_common_archive_root(&raw_paths);
@@ -69,8 +79,7 @@ pub(super) fn extract_skill_bundle(
                 RuntimeDispatchErrorKind::OutputTooLarge,
             ));
         }
-        let entry_name = file.name().to_string();
-        let mut path = normalize_archive_path(Path::new(&entry_name))?;
+        let mut path = normalize_archive_path(Path::new(&entry_name(&file)?))?;
         if let Some(root) = &strip_root
             && let Ok(stripped) = path.strip_prefix(root)
         {

@@ -113,7 +113,7 @@ async fn connect_once_attempt() -> Result<Docker, RuntimeProcessError> {
     }
 
     if let Ok(docker) = Docker::connect_with_local_defaults()
-        && docker.ping().await.is_ok()
+        && let Ok(docker) = negotiate_and_ping(docker).await
     {
         return Ok(docker);
     }
@@ -127,7 +127,7 @@ async fn connect_once_attempt() -> Result<Docker, RuntimeProcessError> {
                     &socket,
                     CONNECT_ATTEMPT_TIMEOUT.as_secs(),
                     bollard::API_DEFAULT_VERSION,
-                ) && docker.ping().await.is_ok()
+                ) && let Ok(docker) = negotiate_and_ping(docker).await
                 {
                     return Ok(docker);
                 }
@@ -180,12 +180,11 @@ async fn connect_override(host: &str) -> Result<Docker, RuntimeProcessError> {
                 "{DOCKER_HOST_ENV} unix socket connect failed"
             ))
         })?;
-        docker.ping().await.map_err(|_e| {
+        return negotiate_and_ping(docker).await.map_err(|_e| {
             RuntimeProcessError::ExecutionFailed(format!(
                 "{DOCKER_HOST_ENV} unix socket ping failed"
             ))
-        })?;
-        return Ok(docker);
+        });
     }
 
     if !is_loopback_docker_host(host) && !docker_host_allow_remote() {
@@ -208,9 +207,20 @@ async fn connect_override(host: &str) -> Result<Docker, RuntimeProcessError> {
             "{DOCKER_HOST_ENV} http endpoint connect failed"
         ))
     })?;
-    docker.ping().await.map_err(|_e| {
+    negotiate_and_ping(docker).await.map_err(|_e| {
         RuntimeProcessError::ExecutionFailed(format!("{DOCKER_HOST_ENV} http endpoint ping failed"))
-    })?;
+    })
+}
+
+/// Settle on an API version the daemon supports, then check that it answers.
+///
+/// Bollard sends [`bollard::API_DEFAULT_VERSION`] on every request to an
+/// explicit endpoint, and a daemon older than that rejects the request as
+/// "client version is too new". Negotiation caps the client at the daemon's
+/// own version, so older supported daemons keep working.
+async fn negotiate_and_ping(docker: Docker) -> Result<Docker, bollard::errors::Error> {
+    let docker = docker.negotiate_version().await?;
+    docker.ping().await?;
     Ok(docker)
 }
 
