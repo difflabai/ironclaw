@@ -795,7 +795,78 @@ fn reborn_contracts_crates_carry_a_checked_size_ceiling() {
         // obligations that were previously prose in a design doc no
         // implementor reads. Enforcement of all of it stays where it was.
         // Count read from this test's own failure message.
-        ("ironclaw_extension_contracts", 10_512),
+        // 10_512 -> 10_672 (2026-08-19, #7681 private connect nudge): a union
+        // re-pin, not one change's growth. Main alone had already reached
+        // 10_639 (measured on origin/main with this row at 0), consuming 127
+        // of the 150-line working slack before this branch merged; the
+        // branch's own delta is +33 lines — the `OutboundVisibility` enum and
+        // the `visibility` field on `OutboundEnvelope`, plus
+        // `ChannelReply::supports_private_delivery` and the doc that names it
+        // as the fail-closed input for host decisions that depend on a
+        // delivery staying private. Declaration only: the ephemeral endpoint
+        // routing lives in the Slack package and the link decision in
+        // ironclaw_extension_host. Count read from this test's own failure
+        // message on the merged tree.
+        // 10_672 -> 10_841 (2026-08-14, capability response normalization):
+        // ToolAdapter auth errors carry the neutral bounded provider diagnostic
+        // through the extension ABI. Parsing and model-safety behavior remain
+        // in runtime lanes and loop_host.
+        // 10_841 -> 11_451 (2026-08-22, `[[memory.scheduled_ops]]`): the
+        // scheduled-op declaration family on the `[memory]` surface — the
+        // closed trigger vocabulary, the tagged op kind and its pass shape,
+        // two host-owned bounds (interval floor, model-call ceiling), the
+        // wire/parsed split that makes an invalid entry unrepresentable, and
+        // the inline test module this ratchet also counts. Declaration and
+        // shape validation only: the two rules needing the manifest-wide view
+        // live in `ironclaw_extension_registry::v3`, asset resolution stays
+        // host-side like `guidance_doc`'s, and nothing here schedules,
+        // dispatches, or invokes anything. Count read from this test's own
+        // failure message.
+        // 11_451 -> 12_928 (2026-08-31, progressive reply publication): the
+        // `reply` module — the channel-neutral reply vocabulary
+        // (`ReplyDocument`/`ReplyRevision`, the bounded
+        // display/answer/reasoning newtypes, the sink checkpoint and
+        // evidence bounds), the single `ReplySink` seam that replaced
+        // `ChannelReply` for every reply transport, the reconcile-point
+        // cadence rule, plus the conformance drive and recording sink in
+        // `test_support` and the inline test module this ratchet also counts.
+        // Vocabulary only: publication state, cadence workers, and rendering
+        // live in `ironclaw_outbound`, `ironclaw_assistant`, and the channel
+        // packages.
+        // 12_928 -> 12_896 (2026-08-31, reply-seam consolidation): the
+        // `ReplyChange` change language and its classification moved out of
+        // the public contract (the document's bounded semantic mutators
+        // replaced them; only the host's projection ever produced changes),
+        // and `ReplyId` was deleted. What remains above the 11_451 pre-reply
+        // pin is the seam itself — document + component types, bounded
+        // newtypes, checkpoint/evidence, the sink trait and its
+        // request/report — which every reply-capable channel consumes; the
+        // pin re-captures the measured count rather than restoring 11_451.
+        // Count read from this test's own failure message.
+        // 12_896 -> 12_867 (2026-08-31, reply-vocabulary trim): the dead
+        // `activity_progress` mutator and the never-produced
+        // `ReplyActivityState::{Running, Killed}` variants, plus the unused
+        // `ReplySinkOutcome::retry_after` and `ReplyPhase::as_str` helpers,
+        // were deleted after a workspace-wide consumer sweep. Count read
+        // from this test's own failure message.
+        // 12_867 -> 13_026 (2026-09-04, #7955 not_configured device-link
+        // failure): +13 lines for the `DeviceLinkErrorCode::NotConfigured`
+        // variant and the `DeviceLinkError::NotConfigured` carrier (docs +
+        // code/restartable arms) — closed-vocabulary growth only; the audit
+        // classification lives in ironclaw_auth's driver and the rendering
+        // in the WebUI panel. The rest of the delta is growth main had
+        // already banked inside the +150 window since the 2026-08-31 pin;
+        // per the capture rule the pin re-captures the measured count, read
+        // from this test's own failure message.
+        // Command-menu registration (2026-09-03/08, PR #8072) rides inside
+        // the +150 working window on top of the 13_026 pin: the
+        // `activation_calls`/`deactivation_calls` recipe lists on
+        // `ChannelIngressDescriptor`, the per-list cap in
+        // `ChannelDescriptor::validate` (`TooManyIngressVendorCalls`), and
+        // the cap's inline test (~63 lines). Declaration and shape
+        // validation only; execution stays in ironclaw_extension_host's
+        // lifecycle.
+        ("ironclaw_extension_contracts", 13_026),
         // Raised 17_501 -> 18_570 by #6831 (standardized messaging framework):
         // the growth is the `messaging` vocabulary — the StandardMessagingOp
         // enum, the 12-code error taxonomy, compiled-in canonical schema/prompt
@@ -849,21 +920,62 @@ fn reborn_contracts_crates_carry_a_checked_size_ceiling() {
         // version-plural `StandardOpContract` (`StandardSchemaVersion`,
         // `PublishedSchema`, `output_schema_for`) that keeps `.v1` resolving
         // forever, and `RuntimeCredentialAccountSetup::DeviceLink`.
-        // Declaration + version-lookup only: schema *enforcement* stays in
-        // ironclaw_host_runtime's `standard_op_output`, and the device-link
-        // flow itself lives in ironclaw_auth and the telegram package. About
-        // two thirds of the delta is the inline `#[cfg(test)]` module this
-        // ratchet also counts — the superset property (`.v2` accepts every
-        // `.v1`-valid output) has to be pinned because the runtime validator
-        // is keyed by op, not by version.
-        //
-        // 19_483 -> 19_718 (2026-08-14, merge main / #7532): add the
-        // provider-neutral turn execution
+        // 19_483 -> 19_718 (#7532): the provider-neutral turn execution
         // policy and validated required-skill identity shared by trusted
         // trigger ingress and the runner. Resolution, activation, and
         // capability enforcement remain in their owning implementation crates.
-        // Count read from this test's own failure message after the merge.
-        ("ironclaw_host_api", 19_718),
+        // + (2026-08-13, unbound turns): the `prepared_context` module —
+        // `PreparedTurnDeclarations`, `OutputContract`, `TurnLimits`, the
+        // `PreparedContextSource` admission-probe trait, and the
+        // structured-result capability id constants. Neutral authority
+        // vocabulary only.
+        // Union re-measured on the merged tree (2026-08-14); count read from
+        // this test's own failure message.
+        // Reviewed growth: immutable, provider-neutral output-contract DTOs
+        // belong beside the turn contract consumed across loop families.
+        // 20_156 -> 20_334 (2026-08-19, #7686 restack): capability dispatch-result
+        // declarations retained beside main's provider-neutral output contracts.
+        // 20_334 -> 20_481 (2026-08-14, capability response normalization):
+        // provider diagnostics and rejected-attempt accounting are neutral
+        // dispatch DTOs beside main's provider-neutral output contracts.
+        // Protocol decoding and settlement stay in their owning runtime crates;
+        // the count was re-measured on the merged tree.
+        // 20_481 -> 20_516 (2026-08-19, #7752 merge): +35 lines in `turn.rs`
+        // for `turn::ActivationProvenance`, the enum tagging why a run was
+        // created (Human / ParentAgent / System).
+        // It is turn vocabulary, and `ironclaw_turns` may not own turn
+        // vocabulary — a new turn type goes to `host_api` by that crate's own
+        // charter — so there is no lower crate to move it to. Pure DTO: three
+        // unit variants and a serde derive, no behavior. The 35-line delta is
+        // from the merged `turn.rs`; the resulting ceiling is re-captured from
+        // this test's own report, never counted by eye.
+        // 20_516 -> 20_632 (2026-08-23, #7812): +116 lines for the
+        // `PreparedTurnDeclarations::require_no_approval` narrowing flag and the
+        // `CapabilitySurfacePolicy::without_approval_gated` builder, plus their
+        // inline tests. Both are contract vocabulary with no logic: the flag is
+        // a defaulted bool DTO field, and the builder sets an existing field of
+        // the type that already owns it, matching the sibling
+        // `deny_capability_ids`/`narrow_to_capability_ids` builders. The
+        // behavior that reads them lives in `ironclaw_turn_runner`, so there is
+        // no lower crate to move this to.
+        // 20_632 -> 21_098 (2026-08-26, #7810 merged with main plus final
+        // review fixes): the provider-neutral credentialed-process boundary
+        // adds authorized binding DTOs, invocation bundle keys, the exact
+        // capability descriptor carried through sealed authorization and
+        // durable process continuation, a release-build witness mismatch
+        // error, and the shared sandbox credential-environment validator.
+        // These are neutral contract and authorization-evidence declarations.
+        // Credential selection, staging, execution, bundle I/O, and proxy
+        // substitution remain in their owning kernel, host-runtime, and
+        // sandbox crates. Count re-captured from this test; the stored ceiling
+        // excludes the standing 150-line working tolerance.
+        // 20_948 -> 21_311 (2026-08-27, #7891 rebased onto #7810): the closed
+        // JSON result-page
+        // wire DTO and its model-preview validation boundary. Record parsing,
+        // shallow paging, redaction, and continuation behavior remain in
+        // `ironclaw_threads`; host API only names the provider-neutral controls
+        // and refuses replay of an unredacted page. Count read from this gate.
+        ("ironclaw_host_api", 21_311),
         // 14_479 -> 13_949 (2026-08-07, #7157): downward re-capture after the
         // delivery-heuristic vocabulary (stored trigger delivery targets and
         // their run-profile plumbing) left this crate with the two-lane
@@ -919,27 +1031,32 @@ fn reborn_contracts_crates_carry_a_checked_size_ceiling() {
         // union — the #7147 parallel-baseline lesson applied. Framing/render
         // vocabulary only — scope filtering stays in the memory providers
         // and host runtime. Count read from this test's own failure message.
-        // 13_306 -> 13_316 (2026-08-12, #7416 hook-aware parallel batches):
+        // 13_306 -> 13_390 (2026-08-11, #6985 prompt-prefix stability): typed
+        // leading inline roles keep subagent framing ahead of persisted
+        // conversation history. Role vocabulary and its partition only —
+        // provider assembly stays in ironclaw_llm. Count read from this test's
+        // own failure message.
+        // 13_390 -> 13_400 (2026-08-12, #7416 hook-aware parallel batches):
         // one defaulted port capability declares when ordered batch middleware
         // must retain batch entry. Scheduling and hook behavior remain in their
         // owning loop crates. Count read from this test's own failure message.
-        // 13_316 -> 13_326 (2026-08-12, merge with #7484 context eviction):
+        // 13_400 -> 13_410 (2026-08-12, merge with #7484 context eviction):
         // one bounded truncation-watermark DTO carried across the existing
         // context and prompt contracts. Window selection and task-pinning
         // behavior remain in ironclaw_threads and ironclaw_loop_host.
-        // 13_326 -> 13_334 (2026-08-11, #7484 eviction compaction): typed
+        // 13_410 -> 13_418 (2026-08-11, #7484 eviction compaction): typed
         // tool-result compaction metadata plus window-eviction initiator/mode
         // variants. Cut-point policy and execution remain in agent_loop and
         // loop_host. Count read from this test's own failure message.
-        // 13_334 -> 13_345 (2026-08-12, #7416 fail-closed batch ordering):
+        // 13_418 -> 13_429 (2026-08-12, #7416 fail-closed batch ordering):
         // the batch-ordering port contract now defaults to ordered entry and
         // documents the explicit opt-in required for concurrent singles.
         // Scheduling and wrapper behavior remain in their owning loop crates.
-        // 13_345 -> 13_524 (2026-08-12, #7509 prompt recovery hardening):
+        // 13_429 -> 13_608 (2026-08-12, #7509 prompt recovery hardening):
         // production prompt validation checks structural limits and control
         // characters only; decoded Basic-auth samples remain test-only. Count
-        // read from this test's own failure message after merging #7416.
-        ("ironclaw_loop_contracts", 13_524),
+        // read from this test's own failure message after merging #7416 and #6985.
+        ("ironclaw_loop_contracts", 13_608),
         // Raised 15_685 -> 15_758 by #7220 (operator inspector API): the growth
         // is bounded, output-only read-view descriptors. Capture, retention,
         // authorization, and transport behavior remain in their owning
@@ -1006,7 +1123,15 @@ fn reborn_contracts_crates_carry_a_checked_size_ceiling() {
         // transparent to serde so no wire shape moved. Declarations only — the
         // device-link flow lives in ironclaw_auth and the telegram package.
         // Count read from this test's own failure message.
-        ("ironclaw_product_contracts", 16_192),
+        // Suggestions add a product-surface-neutral generate/list/start/dismiss
+        // contract shared by WebUI and future channel adapters. The DTOs and
+        // ProductSurface vocabulary belong here; no orchestration moved in.
+        // 16_192 -> 16_581 (2026-08-17, #7688 durable notification inbox plus
+        // suggestions):
+        // typed notification records, pagination, and lifecycle command DTOs.
+        // Storage and lifecycle behavior live in ironclaw_notifications;
+        // this crate only owns the authenticated ProductSurface wire contract.
+        ("ironclaw_product_contracts", 16_581),
         // 832 -> 432 (2026-08-12, #7373 refresh merge, main): re-pinned to the
         // measured count — this row still carried the +400 seed pad the
         // 2026-08-07 re-pin removed from its siblings.
@@ -2186,6 +2311,12 @@ fn provider_tool_names_stay_at_model_protocol_boundaries() {
         // ids and rebuild provider calls for the resolved target.
         "crates/ironclaw_loop_host/src/tool_disclosure.rs",
         "crates/ironclaw_loop_host/src/tool_disclosure_port.rs",
+        // Tool search stores the provider-encoded alias as an exact-match
+        // identifier so a query using the advertised provider name resolves to
+        // its capability. It consumes the single encoding owner
+        // (`ProviderToolName::encode_capability_str`) instead of re-deriving
+        // the `.` -> `__` mapping inline (unbound-turns follow-up, PR #7634).
+        "crates/ironclaw_loop_host/src/tool_search.rs",
         // Composition-local protocol surfaces that reconstruct provider-shaped
         // output or synthetic provider tools.
         "crates/ironclaw_composition/src/llm_admin/openai_compat_serve.rs",
@@ -2194,6 +2325,11 @@ fn provider_tool_names_stay_at_model_protocol_boundaries() {
         // stored replay metadata for the Trace Commons envelope; it moved out
         // of composition into the turn-runner observer seam (WS6, §6.10.1).
         "crates/ironclaw_turn_runner/src/trace_capture.rs",
+        // Prepared-context seeding is a replay boundary: caller-supplied tool
+        // history persists as provider-shaped tool-call reference envelopes
+        // under the seed sentinel identity so the gateway replays it exactly
+        // like live provider history (unbound-turns follow-up, PR #7634).
+        "crates/ironclaw_threads/src/prepared_context.rs",
     ]
     .into_iter()
     .map(|entry| resolve_crate_relative(&root, entry))
@@ -4239,7 +4375,14 @@ fn boundary_rules() -> Vec<BoundaryRule> {
                 "ironclaw_secrets",
                 "ironclaw_skills",
                 "ironclaw_storage",
-                "ironclaw_threads",
+                // `ironclaw_threads` is permitted (unbound-turns, PR #7634):
+                // the prepared chat-completions lane maps wire messages onto
+                // the accept door's seed vocabulary (`agent_message`) and runs
+                // the door's own `validate_prepared_seed_content` BEFORE the
+                // idempotency reservation — one validator, no mirrored bounds
+                // to drift. Thread/turn SERVICES still arrive as
+                // composition-built ports; the edge is vocabulary + the door
+                // validator only (`ironclaw_webui` holds the same edge).
                 "ironclaw_trust",
                 "ironclaw_tui",
                 "ironclaw_turns",

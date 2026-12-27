@@ -3,7 +3,7 @@
 //! `with_tool_disclosure_bridged`, `with_tool_disclosure_off`,
 //! `with_narrowed_capability_surface_policy_for_bridged_test`,
 //! `budget_accounting`, `communication_context_provider`,
-//! `hook_dispatcher_builder_factory`.
+//! `hook_dispatcher_builder_factory`, `with_memory_curation_interval`.
 //! Private child module of `group.rs` (owns the struct + `build_base`/
 //! `into_group`), so it reaches the builder's private fields at module-
 //! private visibility instead of widening them to `pub(crate)`. New builder
@@ -60,6 +60,30 @@ impl RebornIntegrationGroupBuilder {
         self
     }
 
+    /// Install a run-scoped client-tool catalog around the group's actual
+    /// production capability factory. This is a test-only opt-in for driving
+    /// external-tool gates through the caller/coordinator path.
+    pub fn with_external_tools_for_test(
+        mut self,
+        specs: Vec<ironclaw_turns::ExternalToolSpec>,
+    ) -> Self {
+        self.external_tool_specs = Some(specs);
+        self
+    }
+
+    /// E-MEMORY / #7276: register the periodic memory-curation hook at the
+    /// group's `after_turn` point, firing a pass every `interval_turns`
+    /// completed turns. Mirrors production's opt-in shape exactly — production
+    /// wires this only when `[memory].curation_interval_turns` is set AND a
+    /// memory provider resolved, and `into_group` applies the same two-part
+    /// gate over `bound_memory`. A group that does not call this — or calls it
+    /// without binding a memory provider — leaves the point un-wired and is
+    /// behavior-identical to today.
+    pub fn with_memory_curation_interval(mut self, interval_turns: std::num::NonZeroU32) -> Self {
+        self.memory_curation_interval_turns = Some(interval_turns);
+        self
+    }
+
     /// Install an in-memory `InMemoryTurnEventSink` into the group's ONE
     /// planned runtime via production's `subscribe_best_effort` seam
     /// (C-TRACECAP). Read back via
@@ -82,6 +106,13 @@ impl RebornIntegrationGroupBuilder {
     /// its FIRST action (see `tests/integration/trace_capture.rs`).
     pub fn with_trace_capture(mut self) -> Self {
         self.trace_capture = true;
+        self
+    }
+
+    /// Use production's durable loop-milestone event adapter and event store
+    /// over the same RootFilesystem as the group's turn workload.
+    pub fn with_durable_milestone_event_store_for_test(mut self) -> Self {
+        self.durable_milestone_event_store = true;
         self
     }
 
@@ -209,6 +240,13 @@ impl RebornIntegrationGroupBuilder {
     /// behavior byte-identical.
     pub fn with_lease_recovery_interval_for_test(mut self, interval: Duration) -> Self {
         self.lease_recovery_interval_override = Some(interval);
+        self
+    }
+
+    /// Override the scheduler heartbeat interval for a deterministic measured
+    /// workload while preserving the production scheduler and process journal.
+    pub fn with_runner_heartbeat_interval_for_test(mut self, interval: Duration) -> Self {
+        self.runner_heartbeat_interval_override = Some(interval);
         self
     }
 

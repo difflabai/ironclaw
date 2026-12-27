@@ -8,7 +8,7 @@
 use ironclaw_approvals::{ApprovalStatus, ApprovalStoreError};
 use ironclaw_host_api::{
     decision::DenyReason,
-    dispatch::CapabilityDispatcher,
+    dispatch::{CapabilityDispatchResult, CapabilityDispatcher},
     ids::{ApprovalRequestId, CapabilityId},
     resource::ResourceEstimate,
     scope::ExecutionContext,
@@ -19,6 +19,7 @@ use tracing::{debug, warn};
 use super::{
     AuthResumeInput, BlockedResumeKind, CapabilityHost, ResumedDispatchParams, ResumedLeaseState,
 };
+use crate::CapabilityInvocationError;
 use crate::helpers::{
     CapabilityActionKind, approval_not_approved_error_kind, capability_lease_error_kind,
     claim_error_may_be_concurrent_resume, fail_invocation_if_configured,
@@ -26,7 +27,6 @@ use crate::helpers::{
     matching_claimed_approval_lease_for_auth_resume, resume_context_mismatch_kind,
     validate_approval_request_matches_invocation,
 };
-use crate::{CapabilityInvocationError, CapabilityInvocationResult};
 
 impl<'a, D> CapabilityHost<'a, D>
 where
@@ -47,7 +47,7 @@ where
         estimate: ResourceEstimate,
         input: serde_json::Value,
         approval_request_id: Option<ApprovalRequestId>,
-    ) -> Result<CapabilityInvocationResult, CapabilityInvocationError> {
+    ) -> Result<CapabilityDispatchResult, CapabilityInvocationError> {
         let request = AuthResumeInput {
             context,
             capability_id,
@@ -125,7 +125,7 @@ where
         // touching the lease at all — preventing a one-shot lease from being
         // permanently stranded in `Claimed`/`Dispatching` when the capability
         // was unregistered between the original invocation and this resume.
-        let Some(descriptor) = self.registry.get_capability(&request.capability_id) else {
+        let Some(base_descriptor) = self.registry.get_capability(&request.capability_id) else {
             fail_invocation_if_configured(
                 Some(invocation_state),
                 &scope,
@@ -137,6 +137,32 @@ where
                 capability: request.capability_id,
             });
         };
+        let descriptor = match self
+            .enrich_invocation_descriptor(base_descriptor, &request.capability_id, &request.input)
+            .await
+        {
+            Ok(descriptor) => descriptor,
+            Err(error) => {
+                fail_invocation_if_configured(
+                    Some(invocation_state),
+                    &scope,
+                    invocation_id,
+                    "AuthorizationDenied",
+                )
+                .await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.enforce_runtime_policy(&descriptor) {
+            fail_invocation_if_configured(
+                Some(invocation_state),
+                &scope,
+                invocation_id,
+                "RuntimePolicyDenied",
+            )
+            .await;
+            return Err(error);
+        }
 
         // When the invocation previously passed an approval gate, validate and
         // claim the fingerprinted approval lease so the existing approval
@@ -378,7 +404,7 @@ where
             estimate: request.estimate,
             input: request.input,
             authorized_context,
-            descriptor,
+            descriptor: &descriptor,
             lease_state: match approval_lease_to_consume {
                 Some((leases, lease)) => ResumedLeaseState::AlreadyClaimed(leases, Box::new(lease)),
                 None => ResumedLeaseState::NoPriorLease,

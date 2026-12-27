@@ -1,3 +1,4 @@
+// arch-exempt: large_file, one match arm forced by the new Role::HostReminder variant (#6985); no new concern in this file, plan #6985
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -938,6 +939,35 @@ pub(crate) struct GeminiOauthProvider {
     thought_signatures: std::sync::Mutex<HashMap<String, String>>,
 }
 
+/// Provider-specific request options kept together so adding a Gemini
+/// generation or history option does not grow a positional argument list.
+struct GeminiRequestOptions<'a> {
+    tools: Option<&'a [ToolDefinition]>,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    stop_sequences: Option<&'a [String]>,
+    tool_choice: Option<&'a str>,
+    model: &'a str,
+    thought_sigs: &'a HashMap<String, String>,
+    response_format: Option<&'a crate::provider::JsonSchemaResponseFormat>,
+}
+
+fn gemini_schema_response_format(
+    response_format: Option<&crate::provider::CompletionResponseFormat>,
+) -> Result<Option<&crate::provider::JsonSchemaResponseFormat>, LlmError> {
+    match response_format {
+        None => Ok(None),
+        Some(crate::provider::CompletionResponseFormat::JsonSchema(format)) => Ok(Some(format)),
+        Some(crate::provider::CompletionResponseFormat::JsonObject) => {
+            Err(LlmError::InvalidRequest {
+                provider: "gemini_oauth".to_string(),
+                reason: "native JSON-object response mode is not supported by Gemini OAuth"
+                    .to_string(),
+            })
+        }
+    }
+}
+
 /// Parsed Gemini response: (completion, tool_calls, thought_signatures_by_call_id).
 type GeminiParsedResponse = (CompletionResponse, Vec<ToolCall>, HashMap<String, String>);
 
@@ -1010,20 +1040,10 @@ impl GeminiOauthProvider {
     /// Inject thought signatures into model functionCall parts in the active loop.
     /// This prevents 400 errors from Gemini 3.x preview APIs.
     /// Mirrors `ensureActiveLoopHasThoughtSignatures` from the official Gemini CLI.
-    fn ensure_thought_signatures(contents: &mut [serde_json::Value]) {
-        // Find the start of the active loop: the last user turn with a text part.
-        let mut active_loop_start: Option<usize> = None;
-        for (i, item) in contents.iter().enumerate().rev() {
-            if let Some(role) = item.get("role").and_then(|r| r.as_str())
-                && role == "user"
-                && let Some(parts) = item.get("parts").and_then(|p| p.as_array())
-                && parts.iter().any(|p| p.get("text").is_some())
-            {
-                active_loop_start = Some(i);
-                break;
-            }
-        }
-
+    fn ensure_thought_signatures(
+        contents: &mut [serde_json::Value],
+        active_loop_start: Option<usize>,
+    ) {
         let start = match active_loop_start {
             Some(s) => s,
             None => return,
@@ -1416,25 +1436,29 @@ impl GeminiOauthProvider {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn to_gemini_request(
         messages: &[ChatMessage],
-        tools: Option<&[ToolDefinition]>,
-        temperature: Option<f32>,
-        max_tokens: Option<u32>,
-        stop_sequences: Option<&[String]>,
-        tool_choice: Option<&str>,
-        model: &str,
-        thought_sigs: &HashMap<String, String>,
+        options: GeminiRequestOptions<'_>,
     ) -> serde_json::Value {
+        let GeminiRequestOptions {
+            tools,
+            temperature,
+            max_tokens,
+            stop_sequences,
+            tool_choice,
+            model,
+            thought_sigs,
+            response_format,
+        } = options;
         let mut contents = Vec::new();
+        let mut active_loop_start = None;
 
         for msg in messages {
             match msg.role {
                 Role::System => {
                     // System messages are handled via systemInstruction top-level field
                 }
-                Role::User => {
+                Role::User | Role::HostReminder => {
                     // Text part first, then any inline base64 images as
                     // `inlineData` parts so a vision model receives the pixels.
                     let mut parts = vec![serde_json::json!({ "text": msg.content })];
@@ -1447,10 +1471,17 @@ impl GeminiOauthProvider {
                             }));
                         }
                     }
+                    let content_index = contents.len();
                     contents.push(serde_json::json!({
                         "role": "user",
                         "parts": parts
                     }));
+                    // Host reminders render in the user wire shape, but must
+                    // not become the active-loop anchor. Otherwise a trailing
+                    // reminder skips signatures on the preceding tool call.
+                    if msg.role == Role::User {
+                        active_loop_start = Some(content_index);
+                    }
                 }
                 Role::Assistant => {
                     let mut parts = Vec::new();
@@ -1618,19 +1649,30 @@ impl GeminiOauthProvider {
         {
             gen_config.insert("frequencyPenalty".to_string(), serde_json::Value::from(fp));
         }
-        // Response schema / JSON mode
-        if let Ok(mime) = std::env::var("GEMINI_RESPONSE_MIME_TYPE")
-            && !mime.is_empty()
-        {
+        // Provider-native structured output. A request-level schema takes
+        // precedence over legacy environment defaults and always selects
+        // Gemini's JSON response mode; the schema name/strictness are
+        // provider-neutral metadata and are not part of Gemini's vocabulary.
+        if let Some(format) = response_format {
             gen_config.insert(
                 "responseMimeType".to_string(),
-                serde_json::Value::String(mime),
+                serde_json::Value::String("application/json".to_string()),
             );
-        }
-        if let Ok(schema_str) = std::env::var("GEMINI_RESPONSE_JSON_SCHEMA")
-            && let Ok(schema) = serde_json::from_str::<serde_json::Value>(&schema_str)
-        {
-            gen_config.insert("responseJsonSchema".to_string(), schema);
+            gen_config.insert("responseJsonSchema".to_string(), format.schema.clone());
+        } else {
+            if let Ok(mime) = std::env::var("GEMINI_RESPONSE_MIME_TYPE")
+                && !mime.is_empty()
+            {
+                gen_config.insert(
+                    "responseMimeType".to_string(),
+                    serde_json::Value::String(mime),
+                );
+            }
+            if let Ok(schema_str) = std::env::var("GEMINI_RESPONSE_JSON_SCHEMA")
+                && let Ok(schema) = serde_json::from_str::<serde_json::Value>(&schema_str)
+            {
+                gen_config.insert("responseJsonSchema".to_string(), schema);
+            }
         }
 
         // thinkingConfig:
@@ -1667,16 +1709,19 @@ impl GeminiOauthProvider {
         }
 
         if let Some(choice) = tool_choice {
-            let mode = match choice {
-                "auto" => "AUTO",
-                "required" | "any" => "ANY",
-                "none" => "NONE",
-                _ => "AUTO",
+            let (mode, allowed_function_names) = match choice {
+                "auto" => ("AUTO", None),
+                "required" | "any" => ("ANY", None),
+                "none" => ("NONE", None),
+                // A named tool: force function calling restricted to it.
+                specific => ("ANY", Some(vec![specific.to_string()])),
             };
+            let mut function_calling_config = serde_json::json!({"mode": mode});
+            if let Some(allowed) = allowed_function_names {
+                function_calling_config["allowedFunctionNames"] = serde_json::json!(allowed);
+            }
             req["toolConfig"] = serde_json::json!({
-                "functionCallingConfig": {
-                    "mode": mode
-                }
+                "functionCallingConfig": function_calling_config
             });
         }
 
@@ -1695,7 +1740,7 @@ impl GeminiOauthProvider {
             && let Some(contents) = req.get_mut("contents").and_then(|c| c.as_array_mut())
         {
             let mut owned = contents.clone();
-            Self::ensure_thought_signatures(&mut owned);
+            Self::ensure_thought_signatures(&mut owned, active_loop_start);
             *contents = owned;
         }
 
@@ -2138,6 +2183,7 @@ impl LlmProvider for GeminiOauthProvider {
     }
 
     async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse, LlmError> {
+        let response_format = gemini_schema_response_format(request.response_format.as_ref())?;
         let sigs = self
             .thought_signatures
             .lock()
@@ -2145,13 +2191,16 @@ impl LlmProvider for GeminiOauthProvider {
             .clone();
         let req_json = Self::to_gemini_request(
             &request.messages,
-            None,
-            request.temperature,
-            request.max_tokens,
-            request.stop_sequences.as_deref(),
-            None,
-            &self.config.model,
-            &sigs,
+            GeminiRequestOptions {
+                tools: None,
+                temperature: request.temperature,
+                max_tokens: request.max_tokens,
+                stop_sequences: request.stop_sequences.as_deref(),
+                tool_choice: None,
+                model: &self.config.model,
+                thought_sigs: &sigs,
+                response_format,
+            },
         );
         let resp_json = self.send_request(&req_json).await?;
         let (response, _tool_calls, _new_sigs) = Self::from_gemini_response(resp_json)?;
@@ -2162,6 +2211,7 @@ impl LlmProvider for GeminiOauthProvider {
         &self,
         request: crate::provider::ToolCompletionRequest,
     ) -> Result<crate::provider::ToolCompletionResponse, LlmError> {
+        let response_format = gemini_schema_response_format(request.response_format.as_ref())?;
         let tool_defs = if request.tools.is_empty() {
             None
         } else {
@@ -2175,13 +2225,16 @@ impl LlmProvider for GeminiOauthProvider {
             .clone();
         let req_json = Self::to_gemini_request(
             &request.messages,
-            tool_defs,
-            request.temperature,
-            request.max_tokens,
-            request.stop_sequences.as_deref(),
-            request.tool_choice.as_deref(),
-            &self.config.model,
-            &sigs,
+            GeminiRequestOptions {
+                tools: tool_defs,
+                temperature: request.temperature,
+                max_tokens: request.max_tokens,
+                stop_sequences: request.stop_sequences.as_deref(),
+                tool_choice: request.tool_choice.as_deref(),
+                model: &self.config.model,
+                thought_sigs: &sigs,
+                response_format,
+            },
         );
         let resp_json = self.send_request(&req_json).await?;
         let (response, tool_calls, new_sigs) = Self::from_gemini_response(resp_json)?;
@@ -2439,13 +2492,16 @@ mod tests {
 
         let req = GeminiOauthProvider::to_gemini_request(
             &messages,
-            None,
-            None,
-            None,
-            None,
-            None,
-            "gemini-2.0-flash",
-            &HashMap::new(),
+            GeminiRequestOptions {
+                tools: None,
+                temperature: None,
+                max_tokens: None,
+                stop_sequences: None,
+                tool_choice: None,
+                model: "gemini-2.0-flash",
+                thought_sigs: &HashMap::new(),
+                response_format: None,
+            },
         );
 
         let parts = req["contents"][0]["parts"].as_array().expect("parts");
@@ -2471,18 +2527,52 @@ mod tests {
 
         let req = GeminiOauthProvider::to_gemini_request(
             &messages,
-            Some(&tools),
-            None,
-            None,
-            None,
-            None,
-            "gemini-2.0-flash",
-            &HashMap::new(),
+            GeminiRequestOptions {
+                tools: Some(&tools),
+                temperature: None,
+                max_tokens: None,
+                stop_sequences: None,
+                tool_choice: None,
+                model: "gemini-2.0-flash",
+                thought_sigs: &HashMap::new(),
+                response_format: None,
+            },
         );
 
         let decls = &req["tools"][0]["functionDeclarations"];
         assert_eq!(decls[0]["name"], "read_file");
         assert_eq!(decls[0]["description"], "Read a file");
+    }
+
+    #[test]
+    fn test_to_gemini_request_encodes_native_response_schema() {
+        let schema = crate::provider::JsonSchemaResponseFormat::strict(
+            "suggestions",
+            serde_json::json!({
+                "type": "object",
+                "properties": {"items": {"type": "array"}},
+                "required": ["items"]
+            }),
+        );
+        let req = GeminiOauthProvider::to_gemini_request(
+            &[ChatMessage::user("Return suggestions")],
+            GeminiRequestOptions {
+                tools: None,
+                temperature: None,
+                max_tokens: None,
+                stop_sequences: None,
+                tool_choice: None,
+                model: "gemini-2.5-flash",
+                thought_sigs: &HashMap::new(),
+                response_format: Some(&schema),
+            },
+        );
+
+        assert_eq!(
+            req["generationConfig"]["responseMimeType"],
+            "application/json"
+        );
+        assert_eq!(req["generationConfig"]["responseJsonSchema"], schema.schema);
     }
 
     #[test]
@@ -2494,13 +2584,16 @@ mod tests {
 
         let req = GeminiOauthProvider::to_gemini_request(
             &messages,
-            None,
-            None,
-            None,
-            None,
-            None,
-            "gemini-2.0-flash",
-            &HashMap::new(),
+            GeminiRequestOptions {
+                tools: None,
+                temperature: None,
+                max_tokens: None,
+                stop_sequences: None,
+                tool_choice: None,
+                model: "gemini-2.0-flash",
+                thought_sigs: &HashMap::new(),
+                response_format: None,
+            },
         );
 
         let contents = req["contents"].as_array().unwrap();
@@ -2794,13 +2887,16 @@ mod tests {
 
         let req = GeminiOauthProvider::to_gemini_request(
             &messages,
-            None,
-            Some(0.7),
-            Some(4096),
-            None,
-            None,
-            "gemini-2.0-flash",
-            &HashMap::new(),
+            GeminiRequestOptions {
+                tools: None,
+                temperature: Some(0.7),
+                max_tokens: Some(4096),
+                stop_sequences: None,
+                tool_choice: None,
+                model: "gemini-2.0-flash",
+                thought_sigs: &HashMap::new(),
+                response_format: None,
+            },
         );
 
         let gen_cfg = &req["generationConfig"];
@@ -2815,13 +2911,16 @@ mod tests {
 
         let req = GeminiOauthProvider::to_gemini_request(
             &messages,
-            None,
-            None,
-            None,
-            None,
-            None,
-            "gemini-3-flash-preview",
-            &HashMap::new(),
+            GeminiRequestOptions {
+                tools: None,
+                temperature: None,
+                max_tokens: None,
+                stop_sequences: None,
+                tool_choice: None,
+                model: "gemini-3-flash-preview",
+                thought_sigs: &HashMap::new(),
+                response_format: None,
+            },
         );
 
         let thinking = &req["generationConfig"]["thinkingConfig"];
@@ -2836,13 +2935,16 @@ mod tests {
 
         let req = GeminiOauthProvider::to_gemini_request(
             &messages,
-            None,
-            None,
-            None,
-            None,
-            None,
-            "gemini-2.5-flash-thinking",
-            &HashMap::new(),
+            GeminiRequestOptions {
+                tools: None,
+                temperature: None,
+                max_tokens: None,
+                stop_sequences: None,
+                tool_choice: None,
+                model: "gemini-2.5-flash-thinking",
+                thought_sigs: &HashMap::new(),
+                response_format: None,
+            },
         );
 
         let thinking = &req["generationConfig"]["thinkingConfig"];
@@ -2860,13 +2962,16 @@ mod tests {
 
         let req = GeminiOauthProvider::to_gemini_request(
             &messages,
-            None,
-            None,
-            None,
-            Some(&stops),
-            None,
-            "gemini-2.5-flash",
-            &HashMap::new(),
+            GeminiRequestOptions {
+                tools: None,
+                temperature: None,
+                max_tokens: None,
+                stop_sequences: Some(&stops),
+                tool_choice: None,
+                model: "gemini-2.5-flash",
+                thought_sigs: &HashMap::new(),
+                response_format: None,
+            },
         );
 
         let gen_cfg = &req["generationConfig"];
@@ -2888,13 +2993,16 @@ mod tests {
 
         let req_auto = GeminiOauthProvider::to_gemini_request(
             &messages,
-            Some(&tools),
-            None,
-            None,
-            None,
-            Some("auto"),
-            "gemini-2.0-flash",
-            &HashMap::new(),
+            GeminiRequestOptions {
+                tools: Some(&tools),
+                temperature: None,
+                max_tokens: None,
+                stop_sequences: None,
+                tool_choice: Some("auto"),
+                model: "gemini-2.0-flash",
+                thought_sigs: &HashMap::new(),
+                response_format: None,
+            },
         );
         assert_eq!(
             req_auto["toolConfig"]["functionCallingConfig"]["mode"],
@@ -2903,13 +3011,16 @@ mod tests {
 
         let req_req = GeminiOauthProvider::to_gemini_request(
             &messages,
-            Some(&tools),
-            None,
-            None,
-            None,
-            Some("required"),
-            "gemini-2.0-flash",
-            &HashMap::new(),
+            GeminiRequestOptions {
+                tools: Some(&tools),
+                temperature: None,
+                max_tokens: None,
+                stop_sequences: None,
+                tool_choice: Some("required"),
+                model: "gemini-2.0-flash",
+                thought_sigs: &HashMap::new(),
+                response_format: None,
+            },
         );
         assert_eq!(
             req_req["toolConfig"]["functionCallingConfig"]["mode"],
@@ -2918,13 +3029,16 @@ mod tests {
 
         let req_none = GeminiOauthProvider::to_gemini_request(
             &messages,
-            Some(&tools),
-            None,
-            None,
-            None,
-            Some("none"),
-            "gemini-2.0-flash",
-            &HashMap::new(),
+            GeminiRequestOptions {
+                tools: Some(&tools),
+                temperature: None,
+                max_tokens: None,
+                stop_sequences: None,
+                tool_choice: Some("none"),
+                model: "gemini-2.0-flash",
+                thought_sigs: &HashMap::new(),
+                response_format: None,
+            },
         );
         assert_eq!(
             req_none["toolConfig"]["functionCallingConfig"]["mode"],
@@ -2988,13 +3102,16 @@ mod tests {
 
         let req = GeminiOauthProvider::to_gemini_request(
             &messages,
-            None,
-            None,
-            None,
-            None,
-            None,
-            "gemini-1.5-flash",
-            &HashMap::new(),
+            GeminiRequestOptions {
+                tools: None,
+                temperature: None,
+                max_tokens: None,
+                stop_sequences: None,
+                tool_choice: None,
+                model: "gemini-1.5-flash",
+                thought_sigs: &HashMap::new(),
+                response_format: None,
+            },
         );
 
         let system_instruction = req
@@ -3094,7 +3211,7 @@ mod tests {
             }),
         ];
 
-        GeminiOauthProvider::ensure_thought_signatures(&mut contents);
+        GeminiOauthProvider::ensure_thought_signatures(&mut contents, Some(0));
 
         let parts = contents[1]
             .get("parts")
@@ -3108,6 +3225,51 @@ mod tests {
             .count();
 
         assert_eq!(signed_calls, 2); // safety: test-only assertion
+    }
+
+    #[test]
+    fn host_reminder_does_not_displace_gemini_active_loop_anchor() {
+        let messages = vec![
+            ChatMessage::user("call weather"),
+            ChatMessage::assistant_with_tool_calls(
+                None,
+                vec![ToolCall {
+                    id: "call-1".to_string(),
+                    name: "weather".to_string(),
+                    arguments: serde_json::json!({}),
+                    reasoning: None,
+                    signature: None,
+                    arguments_parse_error: None,
+                }],
+            ),
+            ChatMessage::tool_result("call-1", "weather", "sunny"),
+            ChatMessage::host_reminder("Current date/time at loop start: 10:00"),
+        ];
+
+        let request = GeminiOauthProvider::to_gemini_request(
+            &messages,
+            GeminiRequestOptions {
+                tools: None,
+                temperature: None,
+                max_tokens: None,
+                stop_sequences: None,
+                tool_choice: None,
+                model: "gemini-3-pro-preview",
+                thought_sigs: &HashMap::new(),
+                response_format: None,
+            },
+        );
+        let contents = request["contents"].as_array().expect("contents array");
+        let function_call = contents
+            .iter()
+            .flat_map(|content| content["parts"].as_array().into_iter().flatten())
+            .find(|part| part.get("functionCall").is_some())
+            .expect("function call part");
+
+        assert_eq!(
+            function_call["thoughtSignature"],
+            serde_json::Value::String(SYNTHETIC_THOUGHT_SIGNATURE.to_string())
+        );
     }
 
     #[test]
@@ -3187,13 +3349,16 @@ mod tests {
 
         let req = GeminiOauthProvider::to_gemini_request(
             &messages,
-            None,
-            None,
-            None,
-            None,
-            None,
-            "gemini-3-flash-preview",
-            &sigs,
+            GeminiRequestOptions {
+                tools: None,
+                temperature: None,
+                max_tokens: None,
+                stop_sequences: None,
+                tool_choice: None,
+                model: "gemini-3-flash-preview",
+                thought_sigs: &sigs,
+                response_format: None,
+            },
         );
 
         let contents = req["contents"].as_array().unwrap();
@@ -3226,13 +3391,16 @@ mod tests {
         let empty_sigs = HashMap::new();
         let req = GeminiOauthProvider::to_gemini_request(
             &messages,
-            None,
-            None,
-            None,
-            None,
-            None,
-            "gemini-2.0-flash",
-            &empty_sigs,
+            GeminiRequestOptions {
+                tools: None,
+                temperature: None,
+                max_tokens: None,
+                stop_sequences: None,
+                tool_choice: None,
+                model: "gemini-2.0-flash",
+                thought_sigs: &empty_sigs,
+                response_format: None,
+            },
         );
 
         let contents = req["contents"].as_array().unwrap();

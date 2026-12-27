@@ -24,14 +24,14 @@ fn assert_budget_strategy_object_safe(_: &dyn BudgetStrategy) {}
 
 /// Default iteration ceiling: a runaway backstop, not an operational budget.
 ///
-/// Real turns must never hit this. Operational bounds are intended to come
-/// from the resource budget system (cost governor), but that system is not
-/// yet enforced (`ResourceBudgetPolicy.max_model_calls` and the wall-clock
-/// cap are defined, not applied); until it is, this backstop and the
-/// stop-condition strategy (stuck-loop detection) are the only live
-/// ceilings. Long agentic coding turns legitimately run hundreds of model
-/// calls — a small cap here fails the turn closed mid-work and discards
-/// everything the model already did.
+/// Real turns must never hit this. `ResourceBudgetPolicy.max_model_calls`,
+/// `.max_capability_invocations`, and (for the interactive tier)
+/// `.max_wall_clock_seconds` are the primary operational bounds, enforced
+/// every iteration by `BudgetStage`; `DefaultStopConditionStrategy`'s
+/// terminating non-progress check is a second, content-aware backstop
+/// alongside them. This iteration count is the last-resort ceiling behind
+/// both. Long agentic coding turns legitimately run hundreds of model calls
+/// — a small cap here fails the turn closed mid-work.
 pub const DEFAULT_ITERATION_BACKSTOP: u32 = 1_024;
 
 /// Reference baseline `BudgetStrategy`: runaway-backstop iteration cap with
@@ -163,11 +163,13 @@ mod tests {
                 max_checkpoint_bytes: 64 * 1024,
                 require_final_checkpoint: false,
                 allow_no_reply_completion: false,
+                before_model_checkpoint_interval: 1,
             },
             resource_budget_policy: ResourceBudgetPolicy {
                 tier: ResourceBudgetTier::new("budget_strategy_test_tier").expect("valid"),
                 max_model_calls: 32,
                 max_capability_invocations: 64,
+                max_wall_clock_seconds: None,
             },
             personal_context_policy: ironclaw_loop_contracts::PersonalContextPolicy::Excluded,
             runtime_constraints: RuntimeProfileConstraints {

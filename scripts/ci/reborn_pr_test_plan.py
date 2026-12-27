@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Select focused Reborn test lanes for pull requests.
+"""Select focused Reborn test lanes for pull requests and merge groups.
 
-Pull requests run direct evidence for changed packages and test surfaces.
-Merge-queue, main, and manual runs remain exhaustive.
+Diff events run direct evidence for changed packages and test surfaces.
+Global or unattributable merge-group changes widen to exhaustive coverage;
+main and manual runs remain exhaustive.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ import subprocess
 import sys
 import tomllib
 from collections import defaultdict
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,7 +29,15 @@ ROOT = Path(__file__).resolve().parents[2]
 # nothing else covers that lane. See
 # docs/internal/reborn/target-architecture/CHECKLIST.md WS10.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from crate_tree import CrateTreeError, crate_directory  # noqa: E402
+from integration_test_inventory import (  # noqa: E402
+    INTEGRATION_PARTITION_COUNT,
+    planner_test_lanes,
+)
+
+# Owns the publication fence (.mintignore parsing and matching).
+import docs_publication_boundary  # noqa: E402
 
 
 @functools.lru_cache(maxsize=None)
@@ -44,23 +53,92 @@ def _webui_frontend_prefix() -> str:
     return f"{directory}/frontend/"
 
 
-def _sandbox_docker_prefixes() -> tuple[str, ...]:
-    """Sandbox source prefixes whose changes require the Docker lane."""
+@functools.lru_cache(maxsize=None)
+def _sandbox_crate_directory() -> str:
+    """`<ironclaw_sandbox crate dir>`, resolved once per process."""
     try:
-        directory = crate_directory("ironclaw_sandbox", ROOT)
+        return crate_directory("ironclaw_sandbox", ROOT)
     except CrateTreeError as error:
         raise RuntimeError(
             "reborn_pr_test_plan: cannot resolve the ironclaw_sandbox crate, so "
-            f"the source path prefixes used to route the Docker lane are unknown: {error}"
+            f"the source paths used to route the Docker lane are unknown: {error}"
         ) from error
-    return (f"{directory}/src/sandbox_process",)
+
+
+def _sandbox_docker_prefixes() -> tuple[str, ...]:
+    """Sandbox source prefixes whose changes require the Docker lane."""
+    directory = _sandbox_crate_directory()
+    return (
+        f"{directory}/src/sandbox_process",
+        f"{directory}/tests/user_sandbox_docker_live/",
+    )
 
 
 MAX_PR_CRATE_BUCKETS = 3
-FULL_EVENTS = {"merge_group", "push", "workflow_call", "workflow_dispatch", "schedule"}
+DIFF_EVENTS = {"pull_request", "merge_group"}
+FULL_EVENTS = {"push", "workflow_call", "workflow_dispatch", "schedule"}
+ALL_ROOT_PARTITIONS = (0, 1, 2, 3)
+ALL_INTEGRATION_LANES = (*range(INTEGRATION_PARTITION_COUNT), "groups")
+NEXTEST_LIBTEST_TARGET_KINDS = {
+    "lib",
+    "bin",
+    "test",
+    "bench",
+    "example",
+    "proc-macro",
+}
+# Doc-fact contract tests (#7378) read `docs/` pages from inside owning
+# crates, so a published-page edit can fail a cargo test. Route those edits
+# to exactly the doc-fact test binaries (no reverse-dependency widening —
+# prose can only change the assertions that read it); otherwise docs-only
+# PRs merge green and the failure lands on an unrelated change later.
+DOC_FACT_PAGE_TESTS = {
+    "docs/using/cli.mdx": ("ironclaw", "docs_cli_reference"),
+    "docs/api/responses.mdx": ("ironclaw_openai_compat", "docs_responses_contract"),
+}
+DOC_FACT_PUBLISHED_SWEEP = (
+    "ironclaw_extension_registry",
+    "docs_manifest_schema_version",
+)
+DOCS_PREFIX = "docs/"
+DOCS_MINTIGNORE = "docs/.mintignore"
+
+
+@functools.cache
+def _publication_fence() -> list[str]:
+    """The `.mintignore` patterns, parsed from the authoritative file so a
+    removed fence entry widens the routing with the sweep it selects. A
+    missing file means no fence (everything published), matching
+    docs_publication_boundary.find_violations()."""
+    path = Path(__file__).resolve().parents[2] / DOCS_MINTIGNORE
+    if not path.exists():
+        return []
+    return docs_publication_boundary.parse_mintignore(path.read_text(encoding="utf-8"))
+
+
+def _doc_fact_selections(path: str) -> list[tuple[str, str]]:
+    """(package, test target) pairs whose doc-fact tests read this path."""
+    if not path.startswith(DOCS_PREFIX):
+        return []
+    if path == DOCS_MINTIGNORE:
+        # A fence edit changes the sweep's scope; run it.
+        return [DOC_FACT_PUBLISHED_SWEEP]
+    selections = []
+    page = DOC_FACT_PAGE_TESTS.get(path)
+    if page is not None:
+        selections.append(page)
+    if Path(path).suffix in {".md", ".mdx"} and not docs_publication_boundary.is_ignored(
+        PurePosixPath(path[len(DOCS_PREFIX) :]), _publication_fence()
+    ):
+        selections.append(DOC_FACT_PUBLISHED_SWEEP)
+    return selections
+
+
 # Path classes with no Rust or E2E surface any Reborn lane can exercise.
 # `.claude/` is agent guidance (skills, commands, rules) — prose in the same
-# class as `docs/`. It was unclassified until 2026-08-03, which meant the
+# class as `docs/` (whose published Markdown is escalated by the doc-fact arm
+# above before this class applies; only fenced trees and non-page files reach
+# it). It was unclassified until 2026-08-03, which meant the
 # planner's fail-closed arm rejected every PR that touched agent guidance:
 # the only satisfiable behaviour for that class was "never edit it", which is
 # not a policy anyone chose. Classifying it is the fix; loosening the
@@ -91,8 +169,16 @@ IGNORED_PREFIXES = (
     ".codebase-memory/",
 )
 IGNORED_GUIDANCE_PATHS = {
+    "tests/AGENTS.md",
     "tests/CLAUDE.md",
+    "tests/integration/AGENTS.md",
     "tests/integration/CLAUDE.md",
+    # `check-guidance.py`'s alias rule also requires this pair (`crates/` or
+    # `TESTS_PREFIX`); without an explicit entry here it falls into the
+    # `tests/support/reborn_parity_qa/` arm below and over-selects the root
+    # partition for a pure guidance edit.
+    "tests/support/reborn_parity_qa/AGENTS.md",
+    "tests/support/reborn_parity_qa/CLAUDE.md",
 }
 # Repo-root prose/example files with no build or test surface. Root `*.md` is
 # already handled inline below; this covers the non-`.md` siblings.
@@ -163,6 +249,7 @@ QA_HARNESS_PREFIXES = (
     "scripts/telegram_smoke/",
 )
 CHANGED_COVERAGE_MANIFEST = "tests/integration/changed-coverage-exemptions.toml"
+SANDBOX_DOCKER_PREFIXES = ("docker/sandbox/",)
 SANDBOX_DOCKER_EXACT_PATHS = {
     "Dockerfile.sandbox-worker",
     "crates/app/ironclaw_cli/src/runtime/mod.rs",
@@ -315,6 +402,11 @@ PR_STATIC_CONTROL_PATHS = {
     ".cargo/config.toml",
     "tests/integration/coverage-exemptions.toml",
     "tests/integration/coverage-floor.toml",
+    # Release-smoke Python coverage is executed by Code Style's dedicated
+    # `Release smoke script tests` step. It drives the real
+    # `scripts/ci/smoke-release-binary.py`; no Tests (Reborn) Rust lane owns
+    # this unittest module.
+    "tests/test_smoke_release_binary.py",
     # Repo-root `scripts/` is deliberately NOT prefix-classified — the
     # `unmapped test or CI path` arm below exists to force a per-file decision.
     # These are decided:
@@ -382,10 +474,27 @@ PR_STATIC_CONTROL_PATHS = {
     #     exercise a change to it. Surfaced 2026-08-05 (#7259) when the docs
     #     path sweep touched its docstring.
     "scripts/check-type-duplicates.py",
+    #   * Its self-test, `python3 scripts/test-check-type-duplicates.py`, runs
+    #     under Code Style's "Static-check self-tests" step
+    #     (`.github/workflows/code_style.yml`) — the same lane that runs
+    #     `scripts/ci/test-check-guidance.py` and the other `scripts/ci/`
+    #     self-tests covered by the `PR_STATIC_CONTROL_PREFIXES` rule below.
+    #     Neither this file nor `scripts/check-type-duplicates.py` sits under
+    #     `scripts/ci/`, so unlike its sibling neither tripped the workflow's
+    #     `has_code` path filter on its own — a PR touching only this file had
+    #     `fast-checks` (and thus the self-test step) skipped entirely (review
+    #     on #7797). `has_code`'s scope list now names both scripts
+    #     explicitly, pinned by the `has_code` filter's `in_scope` probes in
+    #     `scripts/ci/ws12_workflow_contracts.py`. Static control here means
+    #     "no Tests (Reborn) lane reads it", not "no workflow runs it": Code
+    #     Style owns this self-test, not a Reborn Rust test lane, so it stays
+    #     classified as static control.
+    "scripts/test-check-type-duplicates.py",
     #   * `render-architecture-video.sh` is a local one-command Remotion
-    #     render for docs/internal/architecture-video; referenced only by the
-    #     `architecture-video` Claude skill, never by a workflow. Same PR,
-    #     same reason: the sweep rewrote its VIDEO_DIR path.
+    #     render for docs/internal/architecture-video; never invoked by a
+    #     workflow (the `architecture-video` Claude skill that used to
+    #     reference it was deleted as stale v1-architecture content — see
+    #     `.claude/skills/`). No lane can exercise a change to it.
     "scripts/render-architecture-video.sh",
     #   * `pre-commit-safety.sh` is a local git hook, not a CI lane.
     "scripts/pre-commit-safety.sh",
@@ -445,18 +554,16 @@ PR_STATIC_CONTROL_PATHS = {
     "ironclaw.png",
     "LICENSE-APACHE",
     "LICENSE-MIT",
-    # The Reborn container entrypoint is shell, not Rust: no Reborn test lane
-    # executes it. Code Style owns it end to end — `code_style.yml`'s `has_code`
-    # filter names `docker/reborn/entrypoint.sh` and its "Self-test CI scripts"
-    # step runs `scripts/ci/test-reborn-docker-entrypoint.sh`, which drives the
-    # real script. (`platform-and-compat.yml`'s `has_docker_risk` deliberately
-    # does not cover it — that filter is keyed to `Dockerfile`/`.dockerignore`
-    # and owns the image build, not the entrypoint's behaviour. `docker/` stays
-    # per-file, never a prefix: it mixes classes, and the shipped runtime
+    # The Reborn container startup scripts are shell, not Rust: no Reborn test
+    # lane executes them. Code Style owns their fast self-tests, while
+    # `platform-and-compat.yml` classifies both as Docker risk and exercises
+    # them through the built runtime image. `docker/` stays per-file, never a
+    # prefix: it mixes classes, and the shipped runtime
     # configs beside this script belong to a Rust lane instead — see
     # `DOCKER_RUNTIME_CONFIG_OWNERS` below. `docker/process-sandbox-entrypoint.sh`
     # has no owning lane and must keep refusing.)
     "docker/reborn/entrypoint.sh",
+    "docker/reborn/start-sshd.sh",
 }
 # Shipped container configs a Reborn Rust test parses and asserts on, mapped to
 # the test source that owns them. They are NOT static control: the membership
@@ -502,7 +609,24 @@ REPO_CONFIG_TEST_OWNERS = {
 # hook, while Code Style both triggers on the tree and lints its contents
 # (`scripts/ci/test-ci-comm-locale-pin.sh` follows the symlinks and scans them).
 PR_STATIC_CONTROL_PREFIXES = (".github/workflows/", "scripts/ci/", ".githooks/")
-SHARED_REBORN_ACTION_PREFIXES = (".github/actions/setup-sccache-dist/",)
+# cargo-dist's build-setup fragment. cargo-dist re-inlines it into
+# `.github/workflows/ironclaw-release.yml` on every `dist generate`, so it is
+# workflow source that happens to live outside `.github/workflows/` — the same
+# static control as the file it is inlined into, and read by no Reborn lane.
+# The planner fails closed on unclassified paths, so a `.github/` file with no
+# rule takes the whole PR's plan step down rather than mis-scheduling it.
+PR_STATIC_CONTROL_FRAGMENTS = (".github/dist-build-setup.yml",)
+SHARED_REBORN_ACTION_PREFIXES = (
+    ".github/actions/setup-sccache-dist/",
+    ".github/actions/setup-rust/",
+    # The deliberate mapping the arm below asks for. `install-cargo-component`
+    # is consumed by `coverage.yml` and `platform-and-compat.yml`; a change to
+    # it can move what those lanes build, and no narrow lane exercises it
+    # safely, so it takes the exhaustive plan like its two siblings. Until this
+    # entry existed it hit the fail-closed arm, so a PR editing only that file
+    # took the whole plan step down instead of scheduling anything.
+    ".github/actions/install-cargo-component/",
+)
 BUCKET_WEIGHTS = {
     "reborn-core": 12,
     "auth-security": 9,
@@ -673,26 +797,7 @@ def _root_test_partitions() -> dict[str, int]:
 
 
 def _integration_test_lanes() -> dict[str, str | int]:
-    with (ROOT / "Cargo.toml").open("rb") as manifest:
-        data = tomllib.load(manifest)
-    tests = {
-        entry["path"]: entry["name"]
-        for entry in data.get("test", [])
-        if isinstance(entry, dict)
-        and isinstance(entry.get("name"), str)
-        and isinstance(entry.get("path"), str)
-        and entry["path"].startswith("tests/integration/")
-    }
-    flat_names = sorted(
-        name
-        for name in tests.values()
-        if name.startswith(("reborn_integration_", "reborn_generated_"))
-    )
-    flat_lanes = {name: index % 4 for index, name in enumerate(flat_names)}
-    return {
-        path: "groups" if name.startswith("reborn_group_") else flat_lanes[name]
-        for path, name in tests.items()
-    }
+    return planner_test_lanes(ROOT)
 
 
 def _workspace_packages(metadata: dict[str, Any]) -> tuple[dict[str, str], dict[str, set[str]]]:
@@ -732,23 +837,127 @@ def _affected_packages(changed: set[str], reverse: dict[str, set[str]]) -> set[s
     return affected
 
 
+def _manifest_requires_cargo(package: dict[str, Any]) -> bool:
+    """Whether a whole package needs Cargo's in-process test semantics."""
+    name = str(package.get("name", "<unknown>"))
+    manifest_path = Path(str(package.get("manifest_path", "")))
+    try:
+        manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise ValueError(
+            f"cannot classify test runner for {name} at {manifest_path}: {error}"
+        ) from error
+
+    manifest_targets: list[dict[str, Any]] = []
+    for table in ("lib", "bin", "test", "bench", "example"):
+        value = manifest.get(table, [])
+        if isinstance(value, dict):
+            manifest_targets.append(value)
+        elif isinstance(value, list):
+            manifest_targets.extend(
+                target for target in value if isinstance(target, dict)
+            )
+    if any(target.get("harness") is False for target in manifest_targets):
+        return True
+
+    for target in package.get("targets", []):
+        if not target.get("test", False):
+            continue
+        kinds = set(target.get("kind", []))
+        if not kinds or not kinds <= NEXTEST_LIBTEST_TARGET_KINDS:
+            return True
+    return False
+
+
+def _cargo_required_packages(
+    metadata: dict[str, Any], packages: set[str]
+) -> set[str]:
+    by_name = {str(package["name"]): package for package in metadata["packages"]}
+    missing = sorted(packages - by_name.keys())
+    if missing:
+        raise ValueError(
+            "selected packages are missing from Cargo metadata: " + ", ".join(missing)
+        )
+    return {
+        package
+        for package in packages
+        if _manifest_requires_cargo(by_name[package])
+    }
+
+
+def _annotate_cargo_packages(
+    buckets: list[dict[str, Any]], metadata: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Add the Cargo-only subset after every bucket's package list is final."""
+    full_package_names = {
+        str(package)
+        for bucket in buckets
+        if not bucket.get("exact_targets")
+        for package in bucket.get("packages", [])
+    }
+    cargo_required = _cargo_required_packages(metadata, full_package_names)
+    annotated: list[dict[str, Any]] = []
+    for bucket in buckets:
+        candidate = dict(bucket)
+        if not candidate.get("exact_targets"):
+            cargo_packages = sorted(set(candidate["packages"]) & cargo_required)
+            if cargo_packages:
+                candidate["cargo_packages"] = cargo_packages
+        annotated.append(candidate)
+    return annotated
+
+
 def _full_plan(
     reason: str,
     canonical_packages: list[str],
+    metadata: dict[str, Any],
 ) -> dict[str, Any]:
     return {
         "mode": "full",
         "reasons": [reason],
         "changed_packages": [],
         "affected_packages": canonical_packages,
-        "crate_buckets": _bucket_packages(canonical_packages),
-        "root_partitions": [0, 1, 2, 3],
-        "integration_lanes": [0, 1, 2, 3, "groups"],
-        "run_group_tests": True,
+        "crate_buckets": _annotate_cargo_packages(
+            _bucket_packages(canonical_packages), metadata
+        ),
+        "root_partitions": list(ALL_ROOT_PARTITIONS),
+        "integration_lanes": list(ALL_INTEGRATION_LANES),
         "run_qa_replay": True,
         "run_sandbox_docker": True,
         "coverage_mode": "full",
     }
+
+
+def _merge_group_global_risk(paths: set[str]) -> str | None:
+    """Return the first path whose queue impact cannot be narrowed safely."""
+    for path in sorted(paths):
+        if (
+            path in {"Cargo.lock", ".config/nextest.toml"}
+            or path in PR_STATIC_CONTROL_PATHS
+            or path in PR_STATIC_CONTROL_FRAGMENTS
+            or path.startswith(PR_STATIC_CONTROL_PREFIXES)
+            or path.startswith(SHARED_REBORN_ACTION_PREFIXES)
+        ):
+            return path
+    return None
+
+
+def _unclassified_path_plan(
+    *,
+    event: str,
+    reason: str,
+    canonical_packages: list[str],
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
+    """Fail PR feedback loudly; widen an otherwise valid queue diff."""
+    if event == "merge_group":
+        return _full_plan(
+            f"merge-group scope could not classify {reason}; running the "
+            "exhaustive plan",
+            canonical_packages,
+            metadata,
+        )
+    raise ValueError(reason)
 
 
 def build_plan(
@@ -759,20 +968,49 @@ def build_plan(
     canonical_packages: list[str],
     lockfile_manifest_owned: bool = False,
 ) -> dict[str, Any]:
-    """Build a deterministic test plan, rejecting unknown PR inputs."""
+    """Build a deterministic test plan, rejecting or widening unknown inputs."""
     if event in FULL_EVENTS:
-        return _full_plan(f"{event} requires exhaustive coverage", canonical_packages)
-    if event != "pull_request":
-        return _full_plan(f"unknown event {event!r}", canonical_packages)
+        return _full_plan(
+            f"{event} requires exhaustive coverage", canonical_packages, metadata
+        )
+    if event not in DIFF_EVENTS:
+        return _full_plan(f"unknown event {event!r}", canonical_packages, metadata)
 
     paths = {path.strip().replace("\\", "/") for path in changed_paths if path.strip()}
     if not paths:
         raise ValueError(
-            "empty pull-request diff cannot be classified; refusing to launch "
-            "an unbounded PR matrix"
+            f"empty {event.replace('_', '-')} diff cannot be classified; "
+            "refusing to launch "
+            "an unbounded test matrix"
         )
 
+    if event == "merge_group":
+        global_risk = _merge_group_global_risk(paths)
+        if global_risk is not None:
+            return _full_plan(
+                f"merge-group global or topology input changed: {global_risk}; "
+                "running the exhaustive plan",
+                canonical_packages,
+                metadata,
+            )
+
     package_directories, reverse = _workspace_packages(metadata)
+    if event == "merge_group":
+        changed_manifest = next(
+            (
+                f"{directory}/Cargo.toml"
+                for directory in sorted(package_directories)
+                if f"{directory}/Cargo.toml" in paths
+            ),
+            None,
+        )
+        if changed_manifest is not None:
+            return _full_plan(
+                "merge-group workspace topology input changed: "
+                f"{changed_manifest}; running the exhaustive plan",
+                canonical_packages,
+                metadata,
+            )
     production_packages: set[str] = set()
     direct_test_packages: set[str] = set()
     exact_test_targets: dict[str, set[tuple[str, str]]] = defaultdict(set)
@@ -791,16 +1029,22 @@ def build_plan(
     reasons: list[str] = []
     root_inventory = _root_test_partitions()
     integration_inventory = _integration_test_lanes()
-    sandbox_docker_prefixes = _sandbox_docker_prefixes()
+    group_integration_prefixes = {
+        f"{Path(owner).parent.as_posix()}/"
+        for owner, lane in integration_inventory.items()
+        if lane == "groups"
+    }
+    sandbox_crate_prefixes = _sandbox_docker_prefixes()
+    sandbox_docker_prefixes = SANDBOX_DOCKER_PREFIXES + sandbox_crate_prefixes
     sandbox_docker_exact_paths = set(SANDBOX_DOCKER_EXACT_PATHS)
-    if sandbox_docker_prefixes:
-        sandbox_crate_directory = sandbox_docker_prefixes[0].removesuffix(
-            "/src/sandbox_process"
-        )
+    if sandbox_crate_prefixes:
+        sandbox_crate_directory = _sandbox_crate_directory()
         sandbox_docker_exact_paths.update(
             {
                 f"{sandbox_crate_directory}/Cargo.toml",
                 f"{sandbox_crate_directory}/src/lib.rs",
+                f"{sandbox_crate_directory}/tests/support/user_sandbox_live.rs",
+                f"{sandbox_crate_directory}/tests/user_sandbox_docker_live.rs",
             }
         )
 
@@ -810,6 +1054,7 @@ def build_plan(
             # graph but are not workspace members. Exercise every consumer.
             vendored_dependency_changed = True
             continue
+        path_parts = PurePosixPath(path).parts
         if path == "Cargo.lock":
             if lockfile_manifest_owned:
                 reasons.append(
@@ -833,10 +1078,12 @@ def build_plan(
             nextest_config_changed = True
             continue
         if path.startswith(SHARED_REBORN_ACTION_PREFIXES):
-            # Every `Tests (Reborn)` job installs the compiler cache through
-            # this local action. No narrow lane can exercise a change to it
-            # safely, so use the exhaustive plan just as we do for shared
-            # nextest configuration. Keep other `.github/actions/**` paths
+            # Every `Tests (Reborn)` job installs the compiler cache
+            # (setup-sccache-dist) or the Rust toolchain itself
+            # (setup-rust) through one of these local actions. No narrow
+            # lane can exercise a change to either safely, so use the
+            # exhaustive plan just as we do for shared nextest
+            # configuration. Keep other `.github/actions/**` paths
             # fail-closed until their consumers are mapped deliberately.
             shared_reborn_action_changed = True
             continue
@@ -858,7 +1105,7 @@ def build_plan(
             exact_test_targets[package].add(("test", Path(owner).stem))
             reasons.append(f"repository config parsed by {owner}: {path}")
             continue
-        if path in PR_STATIC_CONTROL_PATHS or path.startswith(
+        if path in PR_STATIC_CONTROL_FRAGMENTS or path in PR_STATIC_CONTROL_PATHS or path.startswith(
             PR_STATIC_CONTROL_PREFIXES
         ):
             reasons.append(f"static CI or workspace-policy checks own: {path}")
@@ -901,6 +1148,13 @@ def build_plan(
         if path == CHANGED_COVERAGE_MANIFEST:
             reasons.append("changed-coverage policy is statically validated")
             continue
+        doc_fact = _doc_fact_selections(path)
+        if doc_fact:
+            for package, target in doc_fact:
+                direct_test_packages.add(package)
+                exact_test_targets[package].add(("test", target))
+            reasons.append(f"doc-fact contract tests read: {path}")
+            continue
         if (
             path in IGNORED_GUIDANCE_PATHS
             or path.startswith(IGNORED_PREFIXES)
@@ -930,26 +1184,52 @@ def build_plan(
             path.startswith("tests/support/reborn_parity_qa/")
             or path == "tests/support_unit_tests.rs"
         ):
-            root_partitions.add(0)
-            reasons.append(
-                "shared root-test support changed; PR runs a representative partition"
-            )
+            if event == "merge_group":
+                root_partitions.update(ALL_ROOT_PARTITIONS)
+                reasons.append(
+                    "shared root-test support changed; merge group runs every root partition"
+                )
+            else:
+                root_partitions.add(0)
+                reasons.append(
+                    "shared root-test support changed; PR runs a representative partition"
+                )
             continue
         if path.startswith("tests/support/") and path not in INTEGRATION_SUPPORT_OWNERS:
             # Direct shared root-test support (tests/support/mod.rs and the
             # modules it declares). The integration group targets also compile
             # this tree via `#[path = "../../support/mod.rs"]`, so schedule a
             # representative lane of each tier.
-            root_partitions.add(0)
-            integration_lanes.add(0)
-            reasons.append(
-                "shared root-test support changed; PR runs a representative "
-                "partition and integration lane"
-            )
+            if event == "merge_group":
+                root_partitions.update(ALL_ROOT_PARTITIONS)
+                integration_lanes.update(ALL_INTEGRATION_LANES)
+                reasons.append(
+                    "shared root-test support changed; merge group runs every "
+                    "root and integration consumer lane"
+                )
+            else:
+                root_partitions.add(0)
+                integration_lanes.add(0)
+                reasons.append(
+                    "shared root-test support changed; PR runs a representative "
+                    "partition and integration lane"
+                )
             continue
         if path in integration_inventory:
             integration_lanes.add(integration_inventory[path])
             reasons.append(f"integration test changed: {path}")
+            continue
+        if any(path.startswith(prefix) for prefix in group_integration_prefixes):
+            integration_lanes.add("groups")
+            reasons.append(f"integration group scenario changed: {path}")
+            continue
+        if (
+            len(path_parts) >= 4
+            and path_parts[:2] == ("tests", "integration")
+            and path_parts[2].startswith("group_")
+        ):
+            integration_lanes.add("groups")
+            reasons.append(f"unregistered integration group path changed: {path}")
             continue
         if path in INTEGRATION_SUPPORT_OWNERS:
             owner = INTEGRATION_SUPPORT_OWNERS[path]
@@ -967,6 +1247,23 @@ def build_plan(
         if snapshot_owner is not None:
             integration_lanes.add(integration_inventory[snapshot_owner])
             reasons.append(f"integration test snapshot changed: {path}")
+            continue
+        if path.startswith("tests/integration/support/"):
+            if event == "merge_group":
+                # Root parity/QA binaries and every flat/group integration
+                # target compile this support tree, so the queue must run all
+                # of those consumers together.
+                root_partitions.update(ALL_ROOT_PARTITIONS)
+                integration_lanes.update(ALL_INTEGRATION_LANES)
+                reasons.append(
+                    "shared integration support changed; merge group runs every "
+                    "root and integration consumer lane"
+                )
+            else:
+                integration_lanes.add(0)
+                reasons.append(
+                    "shared integration support changed; PR runs a representative lane"
+                )
             continue
         if path.startswith("tests/integration/"):
             integration_lanes.add(0)
@@ -995,7 +1292,12 @@ def build_plan(
             reasons.append(f"integration fixture changed: {path}")
             continue
         if path.startswith(("tests/reborn_", "tests/e2e/reborn_", "scripts/ci/reborn-")):
-            raise ValueError(f"unmapped Reborn test path: {path}")
+            return _unclassified_path_plan(
+                event=event,
+                reason=f"unmapped Reborn test path: {path}",
+                canonical_packages=canonical_packages,
+                metadata=metadata,
+            )
         if path.startswith("tests/e2e/"):
             # E2E scenarios and support live in the dedicated
             # `reborn-e2e.yml` workflow, which runs its own changed-path
@@ -1097,6 +1399,7 @@ def build_plan(
                     "a crate path maps to no workspace package (deletion or "
                     f"rename): {path}; this PR runs the exhaustive plan",
                     canonical_packages,
+                    metadata,
                 )
             directory = next(
                 directory
@@ -1124,7 +1427,12 @@ def build_plan(
                 reasons.append(f"production package changed: {package}")
             continue
         if path.startswith(("tests/reborn_", "tests/e2e/reborn_", "scripts/ci/reborn-")):
-            raise ValueError(f"unmapped Reborn test path: {path}")
+            return _unclassified_path_plan(
+                event=event,
+                reason=f"unmapped Reborn test path: {path}",
+                canonical_packages=canonical_packages,
+                metadata=metadata,
+            )
         if path.startswith("tests/e2e/"):
             # The browser/E2E suite has its own workflow (`reborn-e2e.yml`,
             # `paths: tests/e2e/**`) with its own scope detection, so this
@@ -1134,23 +1442,36 @@ def build_plan(
             reasons.append(f"dedicated Reborn E2E workflow owns: {path}")
             continue
         if path.startswith(("scripts/", "tests/", ".github/actions/")):
-            raise ValueError(f"unmapped test or CI path: {path}")
-        raise ValueError(f"unclassified pull-request path: {path}")
+            return _unclassified_path_plan(
+                event=event,
+                reason=f"unmapped test or CI path: {path}",
+                canonical_packages=canonical_packages,
+                metadata=metadata,
+            )
+        return _unclassified_path_plan(
+            event=event,
+            reason=f"unclassified pull-request path: {path}",
+            canonical_packages=canonical_packages,
+            metadata=metadata,
+        )
 
     if vendored_dependency_changed:
         return _full_plan(
             "vendored production dependency changed; this PR runs the exhaustive plan",
             canonical_packages,
+            metadata,
         )
     if nextest_config_changed:
         return _full_plan(
             "nextest runner config changed; this PR runs the exhaustive plan",
             canonical_packages,
+            metadata,
         )
     if shared_reborn_action_changed:
         return _full_plan(
-            "shared sccache action changed; this PR runs the exhaustive plan",
+            "shared reborn action changed; this PR runs the exhaustive plan",
             canonical_packages,
+            metadata,
         )
 
     canonical_set = set(canonical_packages)
@@ -1180,13 +1501,16 @@ def build_plan(
             for package in sorted(bucket_packages)
             for kind, name in sorted(exact_test_targets[package])
         ]
-    if len(buckets) > MAX_PR_CRATE_BUCKETS:
+    # PR feedback is latency-bounded; merge-group coverage stays exhaustive
+    # and preserves every canonical bucket boundary.
+    if event == "pull_request" and len(buckets) > MAX_PR_CRATE_BUCKETS:
         original_bucket_count = len(buckets)
         buckets = _bound_pr_buckets(buckets)
         reasons.append(
             f"coalesced {original_bucket_count} affected crate buckets into "
             f"{len(buckets)} PR jobs without omitting packages"
         )
+    buckets = _annotate_cargo_packages(buckets, metadata)
     active = bool(
         buckets
         or root_partitions
@@ -1204,7 +1528,6 @@ def build_plan(
         "integration_lanes": sorted(
             integration_lanes, key=lambda value: (isinstance(value, str), str(value))
         ),
-        "run_group_tests": False,
         "run_qa_replay": run_qa_replay,
         "run_sandbox_docker": run_sandbox_docker,
         "coverage_mode": "none",
@@ -1217,7 +1540,7 @@ def main() -> int:
     parser.add_argument(
         "--changed-files",
         type=Path,
-        help="newline-delimited changed paths; required for pull_request",
+        help="newline-delimited changed paths; required for diff events",
     )
     parser.add_argument(
         "--canonical-packages",

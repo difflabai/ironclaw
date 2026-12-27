@@ -45,6 +45,7 @@ use crate::latency::{
 };
 
 mod calendar_list_events;
+mod gmail_message;
 
 pub const CALENDAR_LIST_CALENDARS_CAPABILITY_ID: &str = "google-calendar.list_calendars";
 pub const CALENDAR_LIST_EVENTS_CAPABILITY_ID: &str = "google-calendar.list_events";
@@ -491,9 +492,10 @@ impl GsuiteExecutor {
             }
         };
         let shape_output_started_at = gsuite_latency_started_at();
-        let output = match response_output(&response) {
+        let output = match response_output(capability.operation, &response).await {
             Ok(output) => output,
             Err(error) => {
+                let error = add_network_usage(error, network_egress_bytes);
                 trace_gsuite_latency_error(
                     "shape_output",
                     latency_fields.as_ref(),
@@ -810,10 +812,21 @@ async fn execute_runtime_http(
         .map_err(map_egress_error)
 }
 
-fn response_output(
+async fn response_output(
+    operation: GsuiteCapabilityOperation,
     response: &ironclaw_host_api::http::RuntimeHttpEgressResponse,
 ) -> Result<Value, GsuiteDispatchError> {
-    let body = response_body_json(response)?;
+    let mut body = response_body_json(response)?;
+    if (200..300).contains(&response.status)
+        && operation == GsuiteCapabilityOperation::GmailGetMessage
+    {
+        body = tokio::task::spawn_blocking(move || gmail_message::normalize(body))
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "Gmail response normalization task failed");
+                GsuiteDispatchError::new(RuntimeDispatchErrorKind::Backend)
+            })??;
+    }
     Ok(json!({
         "status": response.status,
         "body": body,
@@ -1233,7 +1246,7 @@ fn map_credential_error(error: GoogleCredentialError) -> GsuiteDispatchError {
     match error {
         GoogleCredentialError::Recovery(recovery) => {
             GsuiteDispatchError::new(map_recovery_kind(&recovery))
-                .with_reason(GsuiteCredentialDispatchReason::Recovery(Box::new(recovery)))
+                .with_reason(GsuiteCredentialDispatchReason::Recovery(recovery))
         }
         GoogleCredentialError::MissingScopes { missing_scopes } => {
             GsuiteDispatchError::new(RuntimeDispatchErrorKind::Client)
@@ -1571,23 +1584,23 @@ mod tests {
     #[test]
     fn map_credential_error_tests() {
         assert_eq!(
-            map_credential_error(GoogleCredentialError::Recovery(
+            map_credential_error(GoogleCredentialError::Recovery(Box::new(
                 ironclaw_auth::CredentialRecoveryProjection::setup_required(
                     ironclaw_auth::AuthProviderId::new("google").unwrap(),
                     ironclaw_auth::CredentialRecoveryReason::NoAccount,
                     Vec::new(),
                 ),
-            ))
+            )))
             .kind(),
             RuntimeDispatchErrorKind::Client
         );
         assert_eq!(
-            map_credential_error(GoogleCredentialError::Recovery(
+            map_credential_error(GoogleCredentialError::Recovery(Box::new(
                 ironclaw_auth::CredentialRecoveryProjection::account_selection_required(
                     ironclaw_auth::AuthProviderId::new("google").unwrap(),
                     Vec::new(),
                 ),
-            ))
+            )))
             .kind(),
             RuntimeDispatchErrorKind::Client
         );
@@ -1634,7 +1647,7 @@ mod tests {
             Some(&GsuiteCredentialDispatchReason::HostApi)
         );
 
-        let configured_recovery = map_credential_error(GoogleCredentialError::Recovery(
+        let configured_recovery = map_credential_error(GoogleCredentialError::Recovery(Box::new(
             ironclaw_auth::CredentialRecoveryProjection::configured(
                 ironclaw_auth::AuthProviderId::new("google").unwrap(),
                 ironclaw_auth::CredentialAccountProjection {
@@ -1645,10 +1658,11 @@ mod tests {
                     ownership: ironclaw_auth::CredentialOwnership::UserReusable,
                     owner_extension: None,
                     granted_extensions: Vec::new(),
+                    scopes: Vec::new(),
                     secret_handle_count: 1,
                 },
             ),
-        ));
+        )));
         assert_eq!(
             configured_recovery.kind(),
             RuntimeDispatchErrorKind::Backend
@@ -1670,6 +1684,7 @@ mod tests {
                 ownership: ironclaw_auth::CredentialOwnership::UserReusable,
                 owner_extension: None,
                 granted_extensions: Vec::new(),
+                scopes: Vec::new(),
                 secret_handle_count: 1,
             },
         );

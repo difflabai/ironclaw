@@ -1,18 +1,21 @@
 use std::collections::{HashMap, HashSet};
 
-use ironclaw_host_api::turn::LoopResultRef;
+use ironclaw_host_api::turn::{LoopResultRef, TurnOriginKind};
 use ironclaw_host_api::{
     dispatch::DispatchInputIssueCode,
+    execution_policy::ResultDeliveryPolicy,
     ids::CapabilityId,
+    prepared_context::STRUCTURED_RESULT_CAPABILITY_ID,
     result_meta::{CapabilityRecoveryHint, FailureKind, ModelDiagnostic, SameCallRetryConstraint},
 };
 use ironclaw_loop_contracts::{
     AgentLoopDriverHost, AppendCapabilityResultRef, CapabilityApprovalResume, CapabilityAuthResume,
     CapabilityCallCandidate, CapabilityDescriptorView, CapabilityFailure, CapabilityFailureDetail,
-    CapabilityInputIssue, CapabilityInputRepair, CapabilityResultMessage, CapabilitySurfaceVersion,
-    LoopRequest, ModelVisibleToolObservation, ObservationTrust, ProviderToolCall,
-    ProviderToolCallReference, RegisterProviderToolCallRequest, ToolObservationDetail,
-    ToolObservationStatus, ToolRecoveryObservation, VisibleCapabilitySurface,
+    CapabilityInputIssue, CapabilityInputRepair, CapabilityResultIntrinsicOutcome,
+    CapabilityResultMessage, CapabilitySurfaceVersion, LoopRequest, ModelVisibleToolObservation,
+    ObservationTrust, ProviderToolCall, ProviderToolCallReference, RegisterProviderToolCallRequest,
+    ToolObservationDetail, ToolObservationStatus, ToolRecoveryObservation,
+    VisibleCapabilitySurface,
 };
 
 use crate::{
@@ -70,10 +73,11 @@ pub(super) fn capability_invocation_from_auth_resume_candidate(
         pending_auth.disposition,
         Some(ironclaw_host_api::turn::GateResumeDisposition::Denied)
     ) {
-        Some(CapabilityAuthResume::denied())
+        Some(CapabilityAuthResume::denied(pending_auth.gate_ref.clone()))
     } else {
         pending_auth.resume_token.as_ref().map(|token| {
             CapabilityAuthResume::resolved(
+                pending_auth.gate_ref.clone(),
                 token.clone(),
                 pending_auth.prior_approval.as_ref().map(|pa| {
                     ironclaw_loop_contracts::AuthResumeApprovalIdentity {
@@ -223,18 +227,6 @@ pub(super) fn apply_capability_filter(
         .retain(|descriptor| filter.permits(&descriptor.capability_id));
 }
 
-pub(super) fn push_call_signature_once(
-    state: &mut LoopExecutionState,
-    signatures: &mut HashSet<CapabilityCallSignature>,
-    call: &CapabilityCallCandidate,
-) -> Result<CapabilityCallSignature, AgentLoopExecutorError> {
-    let signature = capability_call_signature(call)?;
-    if signatures.insert(signature.clone()) {
-        state.recent_call_signatures.push(signature.clone());
-    }
-    Ok(signature)
-}
-
 pub(super) fn capability_call_signature(
     call: &CapabilityCallCandidate,
 ) -> Result<CapabilityCallSignature, AgentLoopExecutorError> {
@@ -263,6 +255,7 @@ pub(super) async fn append_capability_result_ref(
             .model_observation
             .clone()
             .or_else(|| model_visible_capability_success_observation(call, result)),
+        intrinsic_outcome: completed_result_intrinsic_outcome(host, call, result),
     })
     .await
     .map_err(capability_host_error)?;
@@ -282,6 +275,7 @@ fn model_visible_capability_success_observation(
             result_ref: result.result_ref.as_str().to_string(),
             byte_len: result.byte_len,
             preview: None,
+            structured_json_view: false,
             total_bytes: None,
             next_offset: None,
             item_count: None,
@@ -344,11 +338,32 @@ async fn append_capability_safe_summary_ref_with_observation(
         safe_summary,
         provider_call: provider_tool_call_reference(call),
         model_observation,
+        intrinsic_outcome: None,
     })
     .await
     .map_err(capability_host_error)?;
     state.result_refs.push(result_ref);
     Ok(())
+}
+
+fn completed_result_intrinsic_outcome(
+    host: &(dyn AgentLoopDriverHost + Send + Sync),
+    call: &CapabilityCallCandidate,
+    result: &CapabilityResultMessage,
+) -> Option<CapabilityResultIntrinsicOutcome> {
+    let suppression_enabled = host
+        .run_context()
+        .product_context
+        .as_ref()
+        .filter(|context| context.origin == TurnOriginKind::ScheduledTrigger)
+        .and_then(|context| context.execution_policy.as_ref())
+        .is_some_and(|policy| {
+            policy.result_delivery == ResultDeliveryPolicy::SuppressWhenNothingToReport
+        });
+    (suppression_enabled
+        && result.terminate_hint
+        && call.capability_id.as_str() == STRUCTURED_RESULT_CAPABILITY_ID)
+        .then_some(CapabilityResultIntrinsicOutcome::NothingToReport)
 }
 
 pub(super) fn model_visible_capability_failure_observation(
@@ -608,32 +623,6 @@ pub(super) fn gate_tool_result_summary(kind: GateKind, outcome: &'static str) ->
         GateKind::ExternalTool => "external_tool",
     };
     format!("{gate} gate {outcome}")
-}
-
-pub(super) fn clear_matching_pending_auth_resume(
-    state: &mut LoopExecutionState,
-    call: &CapabilityCallCandidate,
-) {
-    if state
-        .pending_auth_resume
-        .as_ref()
-        .is_some_and(|resume| resume.activity_id == call.activity_id)
-    {
-        state.pending_auth_resume = None;
-    }
-}
-
-pub(super) fn clear_matching_pending_external_tool_resume(
-    state: &mut LoopExecutionState,
-    call: &CapabilityCallCandidate,
-) {
-    if state
-        .pending_external_tool_resume
-        .as_ref()
-        .is_some_and(|resume| resume.activity_id == call.activity_id)
-    {
-        state.pending_external_tool_resume = None;
-    }
 }
 
 /// Reconstruct the parked external-tool call on resume.

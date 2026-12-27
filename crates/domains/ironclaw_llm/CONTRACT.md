@@ -10,6 +10,7 @@ Multi-provider LLM integration with circuit breaker, retry, failover, and respon
 | `config.rs` | LLM config types (`LlmConfig`, `RegistryProviderConfig`, `NearAiConfig`, `BedrockConfig`) |
 | `error.rs` | `LlmError` enum used by all providers |
 | `provider.rs` | `LlmProvider` trait, `ChatMessage`, `ToolCall`, `CompletionRequest`, `sanitize_tool_messages` |
+| `agent_message.rs` | Canonical parts-list message vocabulary (`AgentMessage`) with validity/pairing/bounds validation and total conversions to/from `ChatMessage` |
 | `nearai_chat.rs` | NEAR AI Chat Completions provider (dual auth: session token or API key) |
 | `nearai_tool_message_flattening.rs` | NEAR AI compatibility rewrite for tool-call history |
 | `codex_auth.rs` | Reads Codex CLI `auth.json`, extracts tokens, refreshes ChatGPT OAuth access tokens |
@@ -42,7 +43,7 @@ Multi-provider LLM integration with circuit breaker, retry, failover, and respon
 | `image_models.rs` | Image-generation model metadata table |
 | `vision_models.rs` | Vision-capable model registry for attachment routing |
 | `reasoning_models.rs` | Reasoning-capable model registry (Codex, R1, o-series, etc.) used for thinking-mode dispatch |
-| `models.rs` | Top-level model-name catalog and helpers |
+| `models.rs` | Provider-neutral discovered-model capabilities plus the top-level model-name catalog and helpers |
 | `testing/` | `StubLlm`, `StubErrorKind`, `fault_injection` — gated behind the `test-support` cargo feature for downstream test harnesses |
 
 ## Sub-owner map
@@ -62,16 +63,16 @@ owner, and a deleted one fails until its entry goes.
 
 | Sub-owner | Owns | Never contains | Files |
 |---|---|---|---|
-| `core-contract` | The `LlmProvider` trait, the request/response vocabulary, the error taxonomy, the config types, shared HTTP hardening, and the factory that assembles everything | A vendor protocol, or reliability behavior | `lib.rs`, `provider.rs`, `error.rs`, `config.rs`, `url_check.rs` |
-| `providers` | One concrete `LlmProvider` per vendor and the protocol shims used by that vendor alone | Cross-provider normalization (that is `normalization`), or credential lifecycle (that is `auth-sessions`) | `nearai_chat.rs`, `rig_adapter.rs`, `gemini_oauth.rs`, `codex_chatgpt.rs`, `bedrock.rs`, `openai_codex_provider.rs`, `anthropic_oauth.rs`, `github_copilot.rs`, `nearai_tool_message_flattening.rs`, `responses_reasoning.rs`, `anthropic_thinking.rs` |
+| `core-contract` | The `LlmProvider` trait, the request/response vocabulary, the error taxonomy, the config types, shared HTTP hardening, and the factory that assembles everything | A vendor protocol, or reliability behavior | `lib.rs`, `provider.rs`, `agent_message.rs`, `error.rs`, `config.rs`, `url_check.rs` |
+| `providers` | One concrete `LlmProvider` per vendor and the protocol shims used by that vendor alone | Cross-provider normalization (that is `normalization`), or credential lifecycle (that is `auth-sessions`) | `nearai_chat.rs`, `rig_adapter.rs`, `gemini_oauth.rs`, `codex_chatgpt.rs`, `bedrock.rs`, `openai_codex_provider.rs`, `anthropic_oauth.rs`, `github_copilot.rs`, `github_copilot/tests.rs`, `nearai_tool_message_flattening.rs`, `responses_reasoning.rs`, `anthropic_thinking.rs` |
 | `auth-sessions` | Acquiring, persisting, refreshing and revoking provider credentials, plus the host seam that stores them | Request/response shaping | `auth.rs`, `session.rs`, `openai_codex_session.rs`, `github_copilot_auth.rs`, `codex_auth.rs`, `token_refreshing.rs`, `host.rs` |
-| `registry` | The **provider** catalog: definitions, protocols, base-URL and api-key resolution | Model facts (that is `model-catalog`) | `registry.rs`, `resolution.rs` |
+| `registry` | The **provider** catalog: definitions, protocols, base-URL and api-key resolution | Model facts (that is `model-catalog`) | `registry.rs`, `resolution.rs`, `resolution/tests.rs` |
 | `decorators` | Anything that wraps `dyn LlmProvider` and is not credential work: retry, breaker, failover, cache, hot-reload, cost routing | Vendor protocol | `retry.rs`, `circuit_breaker.rs`, `failover.rs`, `response_cache.rs`, `runtime.rs`, `smart_routing.rs` |
 | `normalization` | Cross-provider wire hygiene in all three directions: outbound tool schemas, inbound tool arguments, inbound content text | A fix that only one provider needs — that belongs beside it in `providers` | `tool_schema.rs`, `tool_schema/placeholder_stripping.rs`, `tool_args.rs`, `reasoning.rs` |
 | `model-catalog` | Facts about **models**: what an endpoint lists, and which models see images, generate images, or think natively | Provider identity or routing | `models.rs`, `reasoning_models.rs`, `vision_models.rs`, `image_models.rs` |
 | `recording` | Trace capture and replay, and binding recorded tool arguments to earlier results | Live provider behavior | `recording.rs`, `trace_binding.rs` |
 | `transcription` | The `TranscriptionProvider` trait and its implementations — a **different trait** from `LlmProvider`, sharing only transports | Anything implementing `LlmProvider` | `transcription/mod.rs`, `transcription/chat_completions.rs`, `transcription/openai.rs` |
-| `test-support` | Fixtures and fault injection, including the published `test-support` feature downstream harnesses consume | Production behavior | `testing/mod.rs`, `testing/fault_injection.rs`, `codex_test_helpers.rs`, `rig_adapter/tests/finish_reason_tests.rs`, `anthropic_oauth/tests.rs` |
+| `test-support` | Fixtures and fault injection, including the published `test-support` feature downstream harnesses consume | Production behavior | `testing/mod.rs`, `testing/fault_injection.rs`, `codex_test_helpers.rs`, `rig_adapter/tests/finish_reason_tests.rs`, `anthropic_oauth/tests.rs`, `anthropic_oauth/tests/prompt_cache_tests.rs` |
 
 Four placement calls worth stating, because each is a file whose *shape*
 suggests one owner and whose *purpose* is another:
@@ -164,11 +165,13 @@ ID, migrate to it immediately. Advanced users can override headers via
 
 **Pricing auto-fetch:** On startup, `NearAiChatProvider` fires a background task to fetch per-model pricing from `/v1/model/list`. If the fetch fails, it silently falls back to `costs::model_cost()` / `costs::default_cost()`. Pricing is stored in-memory only.
 
-**HTTP request timeout:** Non-streaming NEAR AI requests have a 60-second total timeout (`DEFAULT_REQUEST_TIMEOUT_SECS` in `config.rs`). Streaming requests use the same value for time-to-response-headers and each inter-event idle gap, but have no total wall-clock timeout; active long answers must not be cancelled merely because they exceed 60 seconds. The 10 s connect timeout and 30 s TCP keepalive from the shared hardened client also apply (see "Shared client timeout hygiene" below). Rate limit `Retry-After` headers are parsed (both delay-seconds and HTTP-date formats) and forwarded as `LlmError::RateLimited { retry_after }` for the `RetryProvider` to honor.
+**HTTP request timeout:** Non-streaming NEAR AI requests have a 60-second total timeout (`DEFAULT_REQUEST_TIMEOUT_SECS` in `config.rs`). Streaming requests start one absolute progress deadline before sending the request; that same deadline covers response headers, non-success response body reads, and the wait for the first semantic model progress. After progress, it is re-armed only by nonempty text, reasoning, tool-call id/name/argument fragments, or a terminal finish reason. Empty SSE/keepalive events and usage-only frames do not reset it. There is no total wall-clock timeout; active long answers must not be cancelled merely because they exceed 60 seconds. The 10 s connect timeout and 30 s TCP keepalive from the shared hardened client also apply (see "Shared client timeout hygiene" below). Rate limit `Retry-After` headers are parsed (both delay-seconds and HTTP-date formats) and forwarded as `LlmError::RateLimited { retry_after }` for the `RetryProvider` to honor.
 
 **Interrupted streams:** A streamed response is complete only after an SSE `[DONE]` marker or an explicit provider finish reason. EOF, transport failure, or an idle timeout before either terminal signal is `LlmError::StreamInterrupted` even when partial text was received. Never reinterpret a partial response as success or issue a semantic continuation request: the runtime must receive the real failure, and only the original provider stream can preserve exact output and tool-call semantics. Completed malformed or empty responses use `InvalidResponse` / `EmptyResponse`; those are invalid model output, not provider availability.
 
-**Shared client timeout hygiene:** Every production reqwest client in this crate starts from the shared hardened builders in `config.rs`, the single source of truth for connect-timeout (`CONNECT_TIMEOUT_SECS` = 10 s), TCP keepalive (`TCP_KEEPALIVE_SECS` = 30 s), and idle-pool bound (`POOL_IDLE_TIMEOUT_SECS` = 90 s). One-shot requests additionally use `hardened_client_builder(request_timeout_secs)` for a total timeout; streaming responses use `hardened_streaming_client_builder()` and apply header/idle bounds while consuming the stream. Callers chain site-specific options (`.redirect`, `.resolve_to_addrs`, `.default_headers`) onto the returned builder. Do not re-apply these settings inline — change them only in `config.rs`. Exception: the few infallible constructors that cannot return an error (`SessionManager::new_async`, the transcription providers in `transcription/openai.rs` and `transcription/chat_completions.rs`) build via the hardened builder but log a `tracing::error!` and degrade to a bare `Client::new()` on the rare `.build()` failure (e.g. TLS-backend init) rather than failing construction; making the hardened client the only constructable path in these sites is tracked as durable enforcement in issue #5214.
+**Stream visibility:** Retry, failover, and token-refresh decorators must suppress a second attempt after partial text becomes visible unless the sink supports safe replacement. A sink used only to select streaming transport may declare its text invisible; decorators propagate that declaration so discarded partial deltas do not suppress configured retries or fallback.
+
+**Shared client timeout hygiene:** Every production reqwest client in this crate starts from the shared hardened builders in `config.rs`, the single source of truth for connect-timeout (`CONNECT_TIMEOUT_SECS` = 10 s), TCP keepalive (`TCP_KEEPALIVE_SECS` = 30 s), and idle-pool bound (`POOL_IDLE_TIMEOUT_SECS` = 90 s). One-shot requests additionally use `hardened_client_builder(request_timeout_secs)` for a total timeout; streaming responses use `hardened_streaming_client_builder()` and apply the headers-to-first-content and semantic-progress idle bounds while consuming the stream. Callers chain site-specific options (`.redirect`, `.resolve_to_addrs`, `.default_headers`) onto the returned builder. Do not re-apply these settings inline — change them only in `config.rs`. Exception: the few infallible constructors that cannot return an error (`SessionManager::new_async`, the transcription providers in `transcription/openai.rs` and `transcription/chat_completions.rs`) build via the hardened builder but log a `tracing::error!` and degrade to a bare `Client::new()` on the rare `.build()` failure (e.g. TLS-backend init) rather than failing construction; making the hardened client the only constructable path in these sites is tracked as durable enforcement in issue #5214.
 
 ## Circuit Breaker
 
@@ -218,6 +221,7 @@ pub trait LlmProvider: Send + Sync {
 
     // Optional (have defaults)
     async fn list_models(&self) -> Result<Vec<String>, LlmError> { Ok(vec![]) }
+    async fn list_model_catalog(&self) -> Result<Vec<DiscoveredModel>, LlmError> { /* IDs with optional directional modalities */ }
     async fn model_metadata(&self) -> Result<ModelMetadata, LlmError> { /* name only */ }
     fn effective_model_name(&self, requested_model: Option<&str>) -> String { /* uses active */ }
     fn active_model_name(&self) -> String { self.model_name().to_string() }
@@ -228,6 +232,7 @@ pub trait LlmProvider: Send + Sync {
 
 Key notes:
 - `model_name()` returns the configured model name; `active_model_name()` returns the currently active model (may differ if `set_model()` was called — only `NearAiChatProvider` supports this).
+- `list_model_catalog()` is additive to `list_models()`: its default projects legacy model IDs with empty capability metadata. Provider decorators must delegate the detailed method so metadata survives the production chain. NEAR AI preserves recognized top-level or `architecture` input/output modalities from `/models`; unknown or absent modality values are ignored rather than failing discovery. Capabilities are display metadata only and never participate in routing or authorization.
 - `cost_per_token()` returns `(Decimal, Decimal)` using `rust_decimal`. Look up via `costs::model_cost()` in your constructor; fall back to `costs::default_cost()` for unknowns.
 - `RigAdapter` forwards per-request model overrides through rig-core's typed request model field. Do not put `model` in flattened `additional_params`, which would serialize a duplicate top-level JSON key.
 - `complete_with_tools()` is never cached (tool calls can have side effects) — `CachedProvider` always passes them through.
@@ -261,7 +266,7 @@ before assuming any of these ports is wired.
 
 ## Response Cache
 
-`CachedProvider` in `response_cache.rs` caches `complete()` responses. `complete_with_tools()` is never cached (side effects). Cache key is SHA-256 of `(model_name, messages_json, max_tokens, temperature, stop_sequences)`. LRU eviction when `max_entries` is reached; TTL-based expiry on access.
+`CachedProvider` in `response_cache.rs` caches `complete()` responses. `complete_with_tools()` is never cached (side effects). Cache key is SHA-256 of `(model_name, messages_json, max_tokens, temperature, stop_sequences, response_format)`. The `response_format` identity includes an explicit ordinary-vs-structured variant marker and, for structured output, the complete `(name, schema, strict)` envelope. LRU eviction when `max_entries` is reached; TTL-based expiry on access.
 
 **Defaults:** TTL = 1 hour, max entries = 1000. Configure via `LlmConfig` fields: `response_cache_enabled` (env: `LLM_RESPONSE_CACHE_ENABLED`, falls back to `RESPONSE_CACHE_ENABLED`), `response_cache_ttl_secs` (env: `LLM_RESPONSE_CACHE_TTL_SECS`), `response_cache_max_entries` (env: `LLM_RESPONSE_CACHE_MAX_ENTRIES`). Cache is in-memory only — evicted on restart.
 
@@ -356,9 +361,66 @@ Both Anthropic transports emit explicit `cache_control` breakpoints when
   1h automatic marker is an API error (TTL conflict on the last block).
 
 All markers within a request share one TTL, satisfying Anthropic's
-longer-TTL-first ordering rule. Models without cache support (claude-2 era)
-downgrade to `none` via `supports_prompt_cache`. Wire shape is pinned by
+longer-TTL-first ordering rule. `supports_prompt_cache` is a **denylist**:
+every Claude model supports caching except the documented-unsupported
+`claude-2*` and `claude-instant*` families, so a new model family (e.g.
+`claude-fable-5-1`) caches by default without needing an allowlist update.
+Downgrade-to-`none` decisions and their `tracing::warn!` go through the
+single `effective_cache_retention` chokepoint, shared by `with_cache_retention`
+and both transports' construction paths. Wire shape is pinned by
 capture-server tests in both files.
+
+**OpenAI Responses `prompt_cache_key`**: `openai_codex_provider.rs` and
+`codex_chatgpt.rs` set `prompt_cache_key` on the wire to whatever value
+`ToolCompletionRequest`/`CompletionRequest.metadata` carries under
+`ironclaw_llm::PROMPT_CACHE_KEY_METADATA` — a stable per-conversation key
+raises OpenAI's cache hit rate. The loop-host gateway
+(`ironclaw_loop_host::model_gateway::add_request_metadata`) is the one seam
+that inserts it, and it is **never the raw thread id**: `ThreadId` is
+caller-authoritative free text, so the gateway derives a domain-separated
+SHA-256 of `HostManagedModelRequest.thread_id`, hex-encoded and truncated to
+32 characters (`derive_prompt_cache_key`), before it ever reaches an
+outbound request. The field is omitted, never backfilled from `run_id`, when
+no thread id is known (a per-run key would fragment the cache across a
+conversation's turns).
+
+**OpenAI-compatible Chat Completions `prompt_cache_key`**: the same
+metadata-sourced value also reaches the three OpenAI-compatible Chat
+Completions transports, so provider-side prefix caches route consistently
+regardless of which wire shape a turn happens to use:
+
+- `rig_adapter.rs` (`RigAdapter::prompt_cache_key`, called from all four
+  `LlmProvider` methods): merged into rig-core's `additional_params` via the
+  same `merge_additional_params` fill-missing-only helper used for provider
+  defaults, so it never clobbers an existing key. Gated on
+  `prompt_cache_key_supported`, a dedicated flag set `true` by the generic
+  OpenAI-compatible, DeepSeek, and OpenRouter factories — every rig-core path
+  here that serializes an OpenAI Chat Completions request. It stays **false**
+  for the Anthropic protocol, where
+  `prompt_cache_key` is meaningless and `additional_params` already carries
+  `cache_control`, and for the native Gemini and Ollama protocols, whose
+  request shapes are not OpenAI Chat Completions.
+- `nearai_chat.rs` (`NearAiChatProvider::prompt_cache_key`): a
+  `#[serde(skip_serializing_if = "Option::is_none")] prompt_cache_key: Option<String>`
+  field on `ChatCompletionRequest`, populated from request metadata in all
+  four `LlmProvider` methods.
+- `github_copilot.rs` (`GithubCopilotProvider::prompt_cache_key`): same
+  field/gate shape on `OpenAiRequest`, populated in `complete()` and
+  `complete_with_tools()`.
+
+**Kill switch**: `RegistryProviderConfig`/dedicated provider
+`unsupported_params`
+accepts `"prompt_cache_key"` (validated against `registry.rs`'s
+shared `provider.rs::UnsupportedParam::VALID_NAMES`) so an operator can
+suppress the field per provider when a server 400s on unknown fields. The
+checked-in Groq definition uses this switch because Groq caches supported
+models automatically and does not accept this request extension. The
+shared `provider.rs::prompt_cache_key_from_metadata` helper applies that gate
+before reading metadata for rig, NEAR AI, GitHub Copilot, Codex ChatGPT, and
+OpenAI Codex adapters. Catalog resolution carries the same list through
+`RegistryProviderConfig` or `ResolvedDedicatedProviderConfig`; the latter
+populates `NearAiConfig` or `OpenAiCodexConfig` for the corresponding dedicated
+backend.
 
 ## rig_adapter.rs Details
 
@@ -368,11 +430,12 @@ capture-server tests in both files.
 - **System messages** are extracted into the rig-core `preamble` field (concatenated with newlines if multiple).
 - **Tool call IDs** are generated (`generated_tool_call_{seed}`) if the provider returns empty/whitespace IDs.
 - **Tool name normalization**: strips `proxy_` prefix if it matches a known tool (handles some proxy implementations).
+- **OpenAI-compatible reasoning-only responses**: rig-core 0.36 `reasoning_content` is preserved separately from assistant text by both plain and tool-capable non-streaming completions.
 - **OpenAI uses Chat Completions API** (`completions_api()`), not the newer Responses API — the Responses API path panics when tool results are sent back (rig-core doesn't thread `call_id` through `ToolCall`).
 
 ## Streaming Support
 
-`LlmProvider` exposes `complete_streaming()` and `complete_with_tools_streaming()` for provider text deltas. Native streaming is enabled only where IronClaw can observe an authoritative terminal event: NEAR AI, Anthropic OAuth, and Codex Responses. Rig-backed OpenAI Chat Completions and Anthropic API-key providers retain the buffered trait fallback because rig-core 0.33 synthesizes its final response after EOF, so IronClaw cannot distinguish completion from truncation. Other unvalidated providers also remain buffered, including custom OpenAI-compatible endpoints, Gemini OAuth, GitHub Copilot, Bedrock, and Rig-backed Ollama, DeepSeek, OpenRouter, and native Gemini.
+`LlmProvider` exposes `complete_streaming()` and `complete_with_tools_streaming()` for provider text deltas. Native streaming is enabled only where IronClaw can observe an authoritative terminal event: NEAR AI, Anthropic OAuth, and Codex Responses. Rig-backed OpenAI Chat Completions and Anthropic API-key providers retain the buffered trait fallback because rig-core 0.36 synthesizes its final response after EOF, so IronClaw cannot distinguish completion from truncation. Other unvalidated providers also remain buffered, including custom OpenAI-compatible endpoints, Gemini OAuth, GitHub Copilot, Bedrock, and Rig-backed Ollama, DeepSeek, OpenRouter, and native Gemini.
 
 Text deltas are advisory UI progress; the returned response remains authoritative for text, tool calls, finish reason, reasoning artifacts, and usage. Provider decorators must forward both streaming methods. Retry or failover must not append a replacement after visible partial text unless the sink advertises atomic text-replacement support. The response cache bypasses lookup for streaming calls because a stored response cannot reproduce provider deltas honestly.
 

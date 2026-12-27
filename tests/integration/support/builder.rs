@@ -31,8 +31,7 @@ use ironclaw_filesystem::{
     CompositeRootFilesystem, InMemoryBackend, LibSqlRootFilesystem, ScopedFilesystem,
 };
 use ironclaw_host_api::turn::{
-    IdempotencyKey, ReplyTargetBindingRef, SanitizedCancelReason, SourceBindingRef, TurnActor,
-    TurnGateRef, TurnRunId, TurnScope, TurnStatus,
+    IdempotencyKey, SanitizedCancelReason, TurnActor, TurnGateRef, TurnRunId, TurnScope, TurnStatus,
 };
 use ironclaw_host_api::{
     capability_surface::CapabilitySurfacePolicy,
@@ -142,9 +141,10 @@ pub struct RebornIntegrationHarnessBuilder {
     capability: RebornCapabilityBackend,
     keyed_http_responses: Vec<ScriptedHttpResponse>,
     web_access_response_bodies: Vec<Vec<u8>>,
-    /// W4-AUTHGATE-WIRE: FIFO scripted statuses for the `GithubIssueTools`
-    /// backend's **network**-egress lane (see `with_github_network_status`).
-    github_network_statuses: Vec<u16>,
+    /// W4-AUTHGATE-WIRE: FIFO scripted responses for the `GithubIssueTools`
+    /// backend's **network**-egress lane. `None` preserves the existing
+    /// status-only default body; `Some` scripts the exact provider body.
+    github_network_responses: Vec<(u16, Option<Vec<u8>>)>,
     /// S1 seam: FIFO scripted response bodies for the real-egress-pipeline
     /// backend's wire-level transport recorder (see
     /// `with_real_egress_response_bodies`).
@@ -159,6 +159,8 @@ pub struct RebornIntegrationHarnessBuilder {
     /// Mutually exclusive raw-provider behavior for this one-thread harness.
     /// Each model-selecting builder method replaces the previous mode.
     model_mode: ThreadModelMode,
+    /// Wire production's RootFilesystem-backed durable loop milestone sink.
+    durable_milestone_event_store: bool,
     /// C-TRACECAP seam: install an in-memory `TurnEventSink` when `true`.
     turn_event_sink: bool,
     /// Tool disclosure mode for the underlying group's ONE planned runtime.
@@ -195,6 +197,8 @@ pub struct RebornIntegrationHarnessBuilder {
     /// Threaded into
     /// `RebornIntegrationGroupBuilder::with_lease_recovery_interval_for_test`.
     lease_recovery_interval: Option<Duration>,
+    /// Test-only scheduler heartbeat interval override for measured workloads.
+    runner_heartbeat_interval: Option<Duration>,
     /// Test-only canonical-loop iteration limit override.
     planned_default_iteration_limit: Option<std::num::NonZeroU32>,
     /// Test-only runtime seam that rejects final assistant transcript writes.
@@ -279,6 +283,13 @@ impl RebornIntegrationHarnessBuilder {
     /// [`RebornThreadBuilder::park_model`].
     pub fn park_model(mut self, gate: ParkingModelGate) -> Self {
         self.model_mode = ThreadModelMode::Parked(gate);
+        self
+    }
+
+    /// Add deterministic latency at the raw provider seam before every scripted
+    /// model response. The real decorator chain still wraps this provider.
+    pub fn with_model_call_delay_for_test(mut self, delay: Duration) -> Self {
+        self.model_mode = ThreadModelMode::Delayed(delay);
         self
     }
 
@@ -368,6 +379,20 @@ impl RebornIntegrationHarnessBuilder {
     /// call happens after a non-model persistence boundary fails.
     pub fn record_model_calls_for_test(mut self) -> Self {
         self.record_model_calls = true;
+        self
+    }
+
+    /// Wire the production durable loop-milestone adapter and event store over
+    /// the same `RootFilesystem` selected by [`Self::storage`].
+    pub fn with_durable_milestone_event_store_for_test(mut self) -> Self {
+        self.durable_milestone_event_store = true;
+        self
+    }
+
+    /// Override the production scheduler heartbeat interval for a deterministic
+    /// measured workload.
+    pub fn with_runner_heartbeat_interval_for_test(mut self, interval: Duration) -> Self {
+        self.runner_heartbeat_interval = Some(interval);
         self
     }
 
@@ -555,7 +580,7 @@ impl RebornIntegrationHarnessBuilder {
     ///
     /// Implies [`with_builtin_http_tools`](Self::with_builtin_http_tools).
     pub fn with_live_shell(mut self) -> Self {
-        self.capability = RebornCapabilityBackend::BuiltinHttpTools;
+        self.capability = RebornCapabilityBackend::BuiltinHttpToolsDurableIo;
         self.shell_mode = ShellMode::Live;
         self
     }
@@ -599,7 +624,7 @@ impl RebornIntegrationHarnessBuilder {
     /// `GithubHarnessAuthorizer`, which allows every dispatch with an
     /// `InjectCredentialAccountOnce` obligation. A scripted `github.*` tool call
     /// then executes the real WASM module, whose outbound HTTP request has a
-    /// synthetic `Authorization: Bearer <token>` credential injected by the host
+    /// synthetic `Authorization: token <token>` credential injected by the host
     /// egress pipeline before it reaches the recording network egress. Proves
     /// credential injection reaches the wire (T0-SECRET-INJECT).
     ///
@@ -622,7 +647,18 @@ impl RebornIntegrationHarnessBuilder {
     /// path) must be scripted here. Implies [`with_github_issue_tools`](Self::with_github_issue_tools).
     pub fn with_github_network_status(mut self, status: u16) -> Self {
         self.capability = RebornCapabilityBackend::GithubIssueTools;
-        self.github_network_statuses.push(status);
+        self.github_network_responses.push((status, None));
+        self
+    }
+
+    /// Script one exact GitHub WASM provider response on the network lane.
+    /// Use this instead of [`with_github_network_status`](Self::with_github_network_status)
+    /// when the regression depends on the provider's response body as well as
+    /// its status.
+    pub fn with_github_network_response(mut self, status: u16, body: impl Into<Vec<u8>>) -> Self {
+        self.capability = RebornCapabilityBackend::GithubIssueTools;
+        self.github_network_responses
+            .push((status, Some(body.into())));
         self
     }
 
@@ -712,7 +748,7 @@ impl RebornIntegrationHarnessBuilder {
                 CapabilityScriptingInputs {
                     keyed_http_responses: self.keyed_http_responses,
                     web_access_response_bodies: self.web_access_response_bodies,
-                    github_network_statuses: self.github_network_statuses,
+                    github_network_responses: self.github_network_responses,
                     real_egress_response_bodies: self.real_egress_response_bodies,
                 },
                 self.park_tool_gate,
@@ -729,6 +765,9 @@ impl RebornIntegrationHarnessBuilder {
         }
         if self.turn_event_sink {
             group_builder = group_builder.with_turn_event_sink();
+        }
+        if self.durable_milestone_event_store {
+            group_builder = group_builder.with_durable_milestone_event_store_for_test();
         }
         group_builder = group_builder.with_tool_disclosure_mode(self.tool_disclosure);
         if let Some(policy) = self.bridged_policy_override {
@@ -751,6 +790,9 @@ impl RebornIntegrationHarnessBuilder {
         }
         if let Some(interval) = self.lease_recovery_interval {
             group_builder = group_builder.with_lease_recovery_interval_for_test(interval);
+        }
+        if let Some(interval) = self.runner_heartbeat_interval {
+            group_builder = group_builder.with_runner_heartbeat_interval_for_test(interval);
         }
         if let Some(limit) = self.planned_default_iteration_limit {
             group_builder = group_builder.with_iteration_limit_for_test(limit);
@@ -864,13 +906,14 @@ impl RebornIntegrationHarness {
             capability: RebornCapabilityBackend::Echo,
             keyed_http_responses: Vec::new(),
             web_access_response_bodies: Vec::new(),
-            github_network_statuses: Vec::new(),
+            github_network_responses: Vec::new(),
             real_egress_response_bodies: Vec::new(),
             storage: StorageMode::default(),
             safety_context: None,
             shell_mode: ShellMode::default(),
             model_mode: ThreadModelMode::Normal,
             turn_event_sink: false,
+            durable_milestone_event_store: false,
             // General integration tests stay hermetic across production default
             // changes. Disclosure-specific tests opt into Bridged explicitly.
             tool_disclosure: ToolDisclosureMode::Off,
@@ -882,6 +925,7 @@ impl RebornIntegrationHarness {
             park_tool_gate: None,
             runner_lease_ttl: None,
             lease_recovery_interval: None,
+            runner_heartbeat_interval: None,
             planned_default_iteration_limit: None,
             fail_append_finalized_assistant_message: false,
             fail_append_tool_result_reference: false,
@@ -1099,6 +1143,16 @@ impl RebornIntegrationHarness {
         std::sync::Arc::clone(&self.workflow)
     }
 
+    /// The SAME `InMemoryDiagnosticStore` the loop's diagnostic sinks write
+    /// into. Hand this to `RebornServices::with_diagnostic_store` so a test
+    /// reads what the run actually recorded, exactly as production connects
+    /// the two in `product_surface.rs:98`.
+    pub(crate) fn diagnostic_store(
+        &self,
+    ) -> std::sync::Arc<ironclaw_assistant::inspector_store::InMemoryDiagnosticStore> {
+        std::sync::Arc::clone(&self._shared.diagnostic_store)
+    }
+
     /// A fresh binding-service instance over the GROUP-shared product
     /// harness storage — the SAME durable binding ledger the workflow above
     /// resolves through at admission. Delivery proofs hand this to the
@@ -1119,9 +1173,81 @@ impl RebornIntegrationHarness {
         Ok(Arc::new(self.thread_harness.service_instance()?))
     }
 
+    /// Persist a compaction summary over this harness thread.
+    ///
+    /// Tests use this to exercise prompt projection independently from the
+    /// threshold and model-inference paths that create summaries in production.
+    pub(crate) async fn create_compaction_summary_for_test(
+        &self,
+        start_sequence: u64,
+        end_sequence: u64,
+        content: &str,
+        context_mode: Option<ironclaw_threads::SummaryContextMode>,
+    ) -> HarnessResult<ironclaw_threads::SummaryArtifact> {
+        let scope = thread_scope_from_binding(&self.binding)?;
+        Ok(self
+            .thread_service_for_test()?
+            .create_summary_artifact(ironclaw_threads::CreateSummaryArtifactRequest {
+                scope,
+                thread_id: self.binding.thread_id.clone(),
+                start_sequence,
+                end_sequence,
+                summary_kind: ironclaw_threads::SummaryKind::Compaction,
+                content: ironclaw_threads::MessageContent::text(content),
+                model_context_policy: Some(
+                    ironclaw_threads::SummaryModelContextPolicy::ReplaceRangeWhenSelected,
+                ),
+                context_mode,
+            })
+            .await?)
+    }
+
     /// The group-shared turn coordinator every thread's runs execute on.
     pub(crate) fn turn_coordinator_for_test(&self) -> Arc<dyn TurnCoordinator> {
         Arc::clone(&self.coordinator)
+    }
+
+    /// The reply projection the group's planned runtime composes every run's
+    /// document into (see `GroupSharedStorage::reply_projection`).
+    pub(crate) fn reply_projection_for_test(
+        &self,
+    ) -> Arc<ironclaw_assistant::projection::reply::ReplyProjection> {
+        Arc::clone(&self._shared.reply_projection)
+    }
+
+    /// Start the composed coordinator's reply publication over the group's
+    /// REAL kernel handles (the turn coordinator and thread service the
+    /// caller's runs actually live in). A test that wires its own
+    /// `RunDeliveryObserver` without starting the production channel-host
+    /// assembly calls this so the one publication owner reads the group's
+    /// runs; when the assembly already started publication (with the same
+    /// group handles), this is a no-op.
+    pub(crate) fn start_reply_publication_for_test(
+        &self,
+        services: &ironclaw_composition::RebornRuntime,
+    ) {
+        use ironclaw_assistant::{ReplyPublicationSettings, ReplyPublicationWiring};
+        let coordinator = services
+            .delivery_coordinator()
+            .expect("composition built the delivery coordinator");
+        let thread_service = self
+            .thread_service_for_test()
+            .expect("group thread service");
+        let started = coordinator.start_reply_publication(ReplyPublicationWiring {
+            projection: self.reply_projection_for_test(),
+            turn_coordinator: self.turn_coordinator_for_test(),
+            thread_service,
+            approval_context: None,
+            blocked_auth_prompts: None,
+            project_filesystem: Arc::new(ironclaw_assistant::NoProjectFilesystem),
+            session_channel: None,
+            settings: ReplyPublicationSettings::default(),
+        });
+        if !started {
+            tracing::debug!(
+                "reply publication was already started on the composed coordinator; keeping it"
+            );
+        }
     }
 
     /// The group-shared turn-state store paired with
@@ -1996,6 +2122,26 @@ impl RebornIntegrationHarness {
         .await
     }
 
+    /// Deny a blocked client-tool gate without submitting an output. The
+    /// typed precondition drives the same coordinator resume path as the
+    /// product external-tool surface and prevents parked-call redispatch.
+    pub async fn deny_external_tool_gate(
+        &self,
+        run_id: TurnRunId,
+        gate_ref: &TurnGateRef,
+    ) -> HarnessResult<()> {
+        if !gate_ref.as_str().starts_with("gate:external_tool-") {
+            return Err(format!("expected an external-tool gate ref, got {gate_ref:?}").into());
+        }
+        self.resume_run(
+            run_id,
+            gate_ref.clone(),
+            Some(GateResumeDisposition::Denied),
+            ResumeTurnPrecondition::BlockedExternalToolGate,
+        )
+        .await
+    }
+
     /// Resolve a blocked AUTH gate the "user submitted credentials" way
     /// (C-JOURNEY convergence seam): seed a real GitHub credential account
     /// (`seed_github_credential_account`) so the parked capability's next
@@ -2176,23 +2322,31 @@ impl RebornIntegrationHarness {
         Ok(())
     }
 
-    /// Drive one device link end to end through the **production** step
-    /// machine — the same `DeviceLinkFlowDriver` the WebUI routes dispatch to,
-    /// resolved off the composed product-auth bundle — and return the
-    /// credential account it minted.
-    ///
-    /// What is real here is everything except the vendor: composition's
-    /// driver, the auth-side revision compare-and-swap and TTLs, the extension
-    /// host's snapshot resolution and rate limits, provisional custody, the
-    /// completion mint with its ownership pin, and the durable blob write. The
-    /// vendor half is the harness's scripted adapter, because the real one
-    /// speaks MTProto over a socket with no injectable seam.
-    pub async fn link_device_through_product_auth(
+    /// Start one device link through the production driver and return the
+    /// first durable record it minted — the frame a card renders straight
+    /// after `start`. A vendor that fails `begin` lands here as a terminal
+    /// `Failed` record, not as a call error.
+    pub async fn start_device_link_through_product_auth(
         &self,
         provider: &str,
         extension_id: &str,
-        password: &str,
-    ) -> HarnessResult<ironclaw_auth::CredentialAccount> {
+    ) -> HarnessResult<ironclaw_auth::AuthFlowRecord> {
+        let (_, _, _, record) = self
+            .begin_device_link_through_product_auth(provider, extension_id)
+            .await?;
+        Ok(record)
+    }
+
+    async fn begin_device_link_through_product_auth(
+        &self,
+        provider: &str,
+        extension_id: &str,
+    ) -> HarnessResult<(
+        Arc<ironclaw_auth::RebornProductAuthServices>,
+        Arc<ironclaw_auth::DeviceLinkFlowDriver>,
+        ironclaw_auth::AuthProductScope,
+        ironclaw_auth::AuthFlowRecord,
+    )> {
         let harness = match &self._shared.capability {
             GroupCapability::HostRuntime(arc) => arc,
             _ => return Err("no host-runtime capability backend to drive a device link".into()),
@@ -2228,6 +2382,29 @@ impl RebornIntegrationHarness {
             })
             .await
             .map_err(|error| format!("device-link start failed: {error:?}"))?;
+        Ok((product_auth, driver, scope, record))
+    }
+
+    /// Drive one device link end to end through the **production** step
+    /// machine — the same `DeviceLinkFlowDriver` the WebUI routes dispatch to,
+    /// resolved off the composed product-auth bundle — and return the
+    /// credential account it minted.
+    ///
+    /// What is real here is everything except the vendor: composition's
+    /// driver, the auth-side revision compare-and-swap and TTLs, the extension
+    /// host's snapshot resolution and rate limits, provisional custody, the
+    /// completion mint with its ownership pin, and the durable blob write. The
+    /// vendor half is the harness's scripted adapter, because the real one
+    /// speaks MTProto over a socket with no injectable seam.
+    pub async fn link_device_through_product_auth(
+        &self,
+        provider: &str,
+        extension_id: &str,
+        password: &str,
+    ) -> HarnessResult<ironclaw_auth::CredentialAccount> {
+        let (product_auth, driver, scope, record) = self
+            .begin_device_link_through_product_auth(provider, extension_id)
+            .await?;
         let flow_id = record.id;
 
         // Poll until the vendor asks for a value, waiting out the back-off the
@@ -2417,8 +2594,6 @@ impl RebornIntegrationHarness {
                 run_id,
                 gate_resolution_ref: gate_ref,
                 precondition,
-                source_binding_ref: SourceBindingRef::new("src:resume")?,
-                reply_target_binding_ref: ReplyTargetBindingRef::new("reply:resume")?,
                 idempotency_key,
                 resume_disposition,
             })
@@ -2556,7 +2731,14 @@ pub(crate) async fn start_postgres_testcontainer() -> HarnessResult<(
         .with_db_name("ironclaw_test")
         .with_user("postgres")
         .with_password("postgres")
-        .with_tag("16-alpine");
+        .with_init_sql(b"CREATE EXTENSION IF NOT EXISTS pg_stat_statements;".to_vec())
+        .with_tag("16-alpine")
+        .with_cmd([
+            "-c",
+            "fsync=off",
+            "-c",
+            "shared_preload_libraries=pg_stat_statements",
+        ]);
     let unavailable = |error: String| -> String {
         if std::env::var("CI").is_ok() {
             panic!("StorageMode::Postgres requires Docker in CI and provisioning failed: {error}");

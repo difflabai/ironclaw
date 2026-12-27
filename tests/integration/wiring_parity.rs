@@ -34,11 +34,13 @@ mod support;
 use std::collections::HashSet;
 
 use ironclaw_host_api::ids::CapabilityId;
+use ironclaw_product_contracts::inspector::DiagnosticScope;
 use reborn_support::builder::RebornIntegrationHarness;
 use reborn_support::group::RebornIntegrationGroup;
 use reborn_support::harness::HarnessResult;
 use reborn_support::harness::options::ToolsProfile;
 use reborn_support::planned_runtime_parts_shape::DefaultPlannedRuntimePartsShape;
+use reborn_support::reply::RebornScriptedReply;
 
 // ---------------------------------------------------------------------------
 // Part 1: DefaultPlannedRuntimeParts Some/None shape parity
@@ -89,8 +91,12 @@ const EXPECTED_PRODUCTION_SHAPE: DefaultPlannedRuntimePartsShape =
         hook_security_audit_sink: true, // runtime.rs:3780 always Some(TracingSecurityAuditSink)
         turn_event_sink: true,          // runtime.rs:3781 always Some(turn_event_sink)
         hook_dispatcher_builder_factory: false, // :3230-3258 None, HooksActivationConfig defaults OFF
-        communication_context_provider: true,   // :3337-3357 Some whenever local_runtime present
-        scheduler_wake_wiring: false, // :2847-2857 None outside Production/MigrationDryRun
+        // None unless `[memory].curation_interval_turns` is set AND a memory
+        // provider resolves (#7276). Curation is opt-in, so the default
+        // production shape leaves the after_turn point un-wired.
+        after_turn_hook_wiring: false,
+        communication_context_provider: true, // :3337-3357 Some whenever local_runtime present
+        scheduler_wake_wiring: false,         // :2847-2857 None outside Production/MigrationDryRun
     };
 
 /// Deliberate test-double substitutions: `(field, reason)`. Every other field
@@ -177,6 +183,7 @@ fn mask(
         "communication_context_provider" => {
             shape.communication_context_provider = from.communication_context_provider
         }
+        "after_turn_hook_wiring" => shape.after_turn_hook_wiring = from.after_turn_hook_wiring,
         "scheduler_wake_wiring" => shape.scheduler_wake_wiring = from.scheduler_wake_wiring,
         other => panic!(
             "ALLOWED_DIVERGENCES references unknown field {other:?} — update this match and \
@@ -216,6 +223,37 @@ async fn test_default_planned_runtime_parts_shape_matches_production() {
         harness.planned_runtime_parts_shape(),
         "RebornIntegrationHarness::test_default()",
     );
+}
+
+/// Task 5 (run-artifact-timings): the harness must hand out the SAME
+/// `InMemoryDiagnosticStore` instance the loop's diagnostic sinks write into,
+/// mirroring production's one-store shape (`runtime.rs:3455`,
+/// `product_surface.rs:98`). Before this test, `group.rs` built a throwaway
+/// store inline and kept no handle, so nothing could read what a run actually
+/// recorded.
+#[tokio::test]
+async fn harness_shares_one_diagnostic_store_with_the_loop() {
+    let harness = RebornIntegrationHarness::builder("wiring-parity")
+        .script([RebornScriptedReply::text("diagnostic")])
+        .build()
+        .await
+        .expect("harness");
+    let run_id = harness
+        .submit_turn("write diagnostics")
+        .await
+        .expect("scripted turn");
+
+    let snapshot = harness
+        .diagnostic_store()
+        .snapshot(&DiagnosticScope::new(
+            harness.binding.tenant_id.clone(),
+            harness.binding.actor_user_id.clone(),
+            harness.binding.thread_id.clone(),
+            run_id,
+        ))
+        .expect("diagnostic snapshot")
+        .expect("the loop must write to the shared diagnostic store");
+    assert!(!snapshot.model_calls.is_empty());
 }
 
 #[tokio::test]

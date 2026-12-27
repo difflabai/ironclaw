@@ -7,7 +7,7 @@
 use ironclaw_approvals::{ApprovalStatus, ApprovalStoreError};
 use ironclaw_host_api::{
     decision::DenyReason,
-    dispatch::CapabilityDispatcher,
+    dispatch::{CapabilityDispatchResult, CapabilityDispatcher},
     ids::{ApprovalRequestId, CapabilityId},
     resource::ResourceEstimate,
     scope::ExecutionContext,
@@ -18,12 +18,12 @@ use super::{
     ApprovalResumeInput, BlockedResumeKind, CapabilityHost, PendingClaimAfterAuth,
     ResumedDispatchParams, ResumedLeaseState,
 };
+use crate::CapabilityInvocationError;
 use crate::helpers::{
     CapabilityActionKind, approval_not_approved_error_kind, fail_invocation_if_configured,
     invocation_fingerprint_for_kind, matching_approval_lease, resume_context_mismatch_kind,
     validate_approval_request_matches_invocation,
 };
-use crate::{CapabilityInvocationError, CapabilityInvocationResult};
 
 impl<'a, D> CapabilityHost<'a, D>
 where
@@ -36,7 +36,7 @@ where
         capability_id: CapabilityId,
         estimate: ResourceEstimate,
         input: serde_json::Value,
-    ) -> Result<CapabilityInvocationResult, CapabilityInvocationError> {
+    ) -> Result<CapabilityDispatchResult, CapabilityInvocationError> {
         let request = ApprovalResumeInput {
             context,
             approval_request_id,
@@ -185,7 +185,7 @@ where
             });
         }
 
-        let Some(descriptor) = self.registry.get_capability(&request.capability_id) else {
+        let Some(base_descriptor) = self.registry.get_capability(&request.capability_id) else {
             fail_invocation_if_configured(
                 Some(invocation_state),
                 &scope,
@@ -197,6 +197,32 @@ where
                 capability: request.capability_id,
             });
         };
+        let descriptor = match self
+            .enrich_invocation_descriptor(base_descriptor, &request.capability_id, &request.input)
+            .await
+        {
+            Ok(descriptor) => descriptor,
+            Err(error) => {
+                fail_invocation_if_configured(
+                    Some(invocation_state),
+                    &scope,
+                    invocation_id,
+                    "AuthorizationDenied",
+                )
+                .await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.enforce_runtime_policy(&descriptor) {
+            fail_invocation_if_configured(
+                Some(invocation_state),
+                &scope,
+                invocation_id,
+                "RuntimePolicyDenied",
+            )
+            .await;
+            return Err(error);
+        }
 
         let Some(lease) = matching_approval_lease(
             capability_leases,
@@ -237,7 +263,7 @@ where
             estimate: request.estimate,
             input: request.input,
             authorized_context,
-            descriptor,
+            descriptor: &descriptor,
             lease_state: ResumedLeaseState::PendingClaim(PendingClaimAfterAuth {
                 leases: capability_leases,
                 grant_id,

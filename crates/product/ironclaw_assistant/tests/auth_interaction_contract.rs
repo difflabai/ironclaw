@@ -19,14 +19,21 @@ use ironclaw_auth::{
     OAuthCallbackClaimRequest, OAuthCallbackFailureInput, OAuthCallbackInput, Timestamp,
     TurnRunRef,
 };
+use ironclaw_filesystem::{InMemoryBackend, ScopedFilesystem};
 use ironclaw_host_api::turn::{
-    AcceptedMessageRef, EventCursor, IdempotencyKey, ReplyTargetBindingRef, RunProfileId,
-    RunProfileVersion, SourceBindingRef, TurnActor, TurnGateRef, TurnId, TurnRunId, TurnScope,
-    TurnStatus,
+    AcceptedMessageRef, EventCursor, IdempotencyKey, RunProfileId, RunProfileVersion, TurnActor,
+    TurnGateRef, TurnId, TurnRunId, TurnScope, TurnStatus,
 };
 use ironclaw_host_api::{
     ids::{AgentId, ExtensionId, InvocationId, ProjectId, TenantId, ThreadId, UserId},
+    mount::{MountGrant, MountPermissions, MountView},
+    path::{MountAlias, VirtualPath},
     resource::ResourceScope,
+};
+use ironclaw_notifications::{
+    LifecycleRef, ListNotificationsRequest, NotificationAction, NotificationId,
+    NotificationInboxStore, NotificationInboxStorePort, NotificationInitialState, NotificationKind,
+    NotificationRecipient, NotificationSeverity, NotificationSource, PublishNotificationRequest,
 };
 use ironclaw_turns::{
     CancelRunRequest, CancelRunResponse, GateResumeDisposition, GetRunStateRequest,
@@ -383,13 +390,13 @@ impl TurnCoordinator for RecordingTurnCoordinator {
             run_id: request.run_id,
             status: *self.status.lock().expect("lock"),
             accepted_message_ref: AcceptedMessageRef::new("msg:auth").expect("valid"),
-            source_binding_ref: SourceBindingRef::new("src:auth").expect("valid"),
-            reply_target_binding_ref: ReplyTargetBindingRef::new("reply:auth").expect("valid"),
             resolved_run_profile_id: RunProfileId::default_profile(),
             resolved_run_profile_version: RunProfileVersion::new(1),
+            output_contract: ironclaw_host_api::output::OutputContract::AssistantMessage,
             allow_steering: true,
             resolved_model_route: None,
             model_usage: None,
+            execution_outcome: None,
             received_at: Utc::now(),
             checkpoint_id: None,
             gate_ref: self.gate_ref.lock().expect("lock").clone(),
@@ -516,6 +523,7 @@ async fn list_pending_auth_projects_challenges_to_minimal_safe_views() {
                     ownership: CredentialOwnership::UserReusable,
                     owner_extension: Some(ExtensionId::new("private.extension").unwrap()),
                     granted_extensions: vec![ExtensionId::new("granted.extension").unwrap()],
+                    scopes: Vec::new(),
                     secret_handle_count: 2,
                 }],
             },
@@ -632,11 +640,39 @@ async fn credential_provided_resumes_completed_auth_gate() {
     );
     let (service, flow_manager, coordinator) =
         service_parts(flow.clone(), vec![flow], actor.clone(), gate_ref.clone());
+    let inbox = notification_inbox();
+    inbox
+        .publish(PublishNotificationRequest {
+            id: auth_notification_id(run_id, &gate_ref),
+            recipient: NotificationRecipient {
+                tenant_id: scope.tenant_id.clone(),
+                user_id: actor.user_id.clone(),
+            },
+            kind: NotificationKind::AuthenticationRequired,
+            severity: NotificationSeverity::Warning,
+            source: NotificationSource {
+                thread_id: Some(scope.thread_id.clone()),
+                turn_run_id: Some(run_id),
+                lifecycle_ref: Some(
+                    LifecycleRef::new(gate_ref.as_str()).expect("auth lifecycle reference"),
+                ),
+                credential_providers: Vec::new(),
+            },
+            action: NotificationAction::OpenThread {
+                thread_id: scope.thread_id.clone(),
+            },
+            initial_state: NotificationInitialState::Open,
+            occurred_at: Utc::now(),
+        })
+        .await
+        .expect("seed auth notification");
+    let service =
+        service.with_notification_inbox(Arc::clone(&inbox) as Arc<dyn NotificationInboxStorePort>);
 
     let response = service
         .resolve(ResolveAuthInteractionRequest {
-            scope,
-            actor,
+            scope: scope.clone(),
+            actor: actor.clone(),
             run_id_hint: Some(run_id),
             gate_ref,
             decision: AuthInteractionDecision::CredentialProvided {
@@ -658,8 +694,23 @@ async fn credential_provided_resumes_completed_auth_gate() {
         resumes[0].precondition,
         ResumeTurnPrecondition::BlockedAuthGate
     );
-    assert_eq!(resumes[0].source_binding_ref.as_str(), "src:auth");
-    assert_eq!(resumes[0].reply_target_binding_ref.as_str(), "reply:auth");
+    let page = inbox
+        .list(ListNotificationsRequest {
+            recipient: NotificationRecipient {
+                tenant_id: scope.tenant_id,
+                user_id: actor.user_id,
+            },
+            limit: 10,
+            cursor: None,
+            include_archived: false,
+        })
+        .await
+        .expect("list auth notification");
+    assert_eq!(page.notifications.len(), 1);
+    assert!(
+        page.notifications[0].resolved_at.is_some(),
+        "verified credential recovery retires the actionable Inbox record"
+    );
 }
 
 #[tokio::test]
@@ -686,6 +737,7 @@ async fn credential_selection_completes_pending_auth_gate_before_resume() {
                 ownership: CredentialOwnership::UserReusable,
                 owner_extension: None,
                 granted_extensions: vec![],
+                scopes: Vec::new(),
                 secret_handle_count: 1,
             }],
         },
@@ -718,8 +770,6 @@ async fn credential_selection_completes_pending_auth_gate_before_resume() {
         resumes[0].precondition,
         ResumeTurnPrecondition::BlockedAuthGate
     );
-    assert_eq!(resumes[0].source_binding_ref.as_str(), "src:auth");
-    assert_eq!(resumes[0].reply_target_binding_ref.as_str(), "reply:auth");
 }
 
 #[tokio::test]
@@ -906,13 +956,41 @@ async fn denied_auth_on_parked_gate_cancels_flow_and_resumes_with_denial_disposi
     );
     let (service, flow_manager, coordinator) =
         service_parts(flow.clone(), vec![flow], actor.clone(), gate_ref.clone());
+    let inbox = notification_inbox();
+    inbox
+        .publish(PublishNotificationRequest {
+            id: auth_notification_id(run_id, &gate_ref),
+            recipient: NotificationRecipient {
+                tenant_id: scope.tenant_id.clone(),
+                user_id: actor.user_id.clone(),
+            },
+            kind: NotificationKind::AuthenticationRequired,
+            severity: NotificationSeverity::Warning,
+            source: NotificationSource {
+                thread_id: Some(scope.thread_id.clone()),
+                turn_run_id: Some(run_id),
+                lifecycle_ref: Some(
+                    LifecycleRef::new(gate_ref.as_str()).expect("auth lifecycle reference"),
+                ),
+                credential_providers: Vec::new(),
+            },
+            action: NotificationAction::OpenThread {
+                thread_id: scope.thread_id.clone(),
+            },
+            initial_state: NotificationInitialState::Open,
+            occurred_at: Utc::now(),
+        })
+        .await
+        .expect("seed denied auth notification");
+    let service =
+        service.with_notification_inbox(Arc::clone(&inbox) as Arc<dyn NotificationInboxStorePort>);
 
     let response = service
         .resolve(ResolveAuthInteractionRequest {
-            scope,
-            actor,
+            scope: scope.clone(),
+            actor: actor.clone(),
             run_id_hint: Some(run_id),
-            gate_ref,
+            gate_ref: gate_ref.clone(),
             decision: AuthInteractionDecision::Deny,
             idempotency_key: IdempotencyKey::new("auth-action-deny").unwrap(),
         })
@@ -938,6 +1016,23 @@ async fn denied_auth_on_parked_gate_cancels_flow_and_resumes_with_denial_disposi
         Some(GateResumeDisposition::Denied)
     ));
     assert!(coordinator.cancellations().is_empty());
+    let notifications = inbox
+        .list(ListNotificationsRequest {
+            recipient: NotificationRecipient {
+                tenant_id: scope.tenant_id,
+                user_id: actor.user_id,
+            },
+            limit: 10,
+            cursor: None,
+            include_archived: true,
+        })
+        .await
+        .expect("list denied auth notification");
+    assert_eq!(notifications.notifications.len(), 1);
+    assert!(
+        notifications.notifications[0].resolved_at.is_none(),
+        "denial does not prove credential recovery, so the auth action remains available"
+    );
 }
 
 #[tokio::test]
@@ -1566,7 +1661,7 @@ async fn auth_resolution_rejects_run_state_actor_mismatch() {
 /// cannot share fakes. This test therefore cannot drive the full
 /// approval → auth two-service flow in a single binary. The cross-service
 /// loop is validated at the executor tier in
-/// `ironclaw_agent_loop::executor::tests::
+/// `ironclaw_agent_loop::executor::tests::auth_resume_identity::
 ///  auth_resume_after_approval_carries_resume_token_and_approval_request_id`.
 ///
 /// The strongest assertion available at THIS tier: verify that
@@ -1749,6 +1844,30 @@ fn service(
     gate_ref: TurnGateRef,
 ) -> DefaultAuthInteractionService {
     service_parts(flow, gates, actor, gate_ref).0
+}
+
+fn notification_inbox() -> Arc<NotificationInboxStore<InMemoryBackend>> {
+    let mounts = MountView::new(vec![MountGrant::new(
+        MountAlias::new("/notifications").expect("notification mount alias"),
+        VirtualPath::new("/engine/test/auth-interaction-notifications")
+            .expect("notification mount target"),
+        MountPermissions::read_write_list_delete(),
+    )])
+    .expect("notification mount view");
+    Arc::new(NotificationInboxStore::new(
+        Arc::new(ScopedFilesystem::with_fixed_view(
+            Arc::new(InMemoryBackend::new()),
+            mounts,
+        )),
+        ironclaw_notifications::NOTIFICATION_INBOX_MAX_RECORDS,
+    ))
+}
+
+fn auth_notification_id(run_id: TurnRunId, gate_ref: &TurnGateRef) -> NotificationId {
+    let lifecycle_key =
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, gate_ref.as_str().as_bytes());
+    NotificationId::new(format!("run:{run_id}:authentication:{lifecycle_key}"))
+        .expect("auth notification id")
 }
 
 fn service_parts(

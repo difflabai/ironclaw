@@ -16,6 +16,8 @@ use ironclaw_host_api::{
 use crate::recipe::{IngressVerificationRecipe, RecipeValidationError};
 
 const MAX_CHANNEL_COMMANDS: usize = 32;
+/// Per-list cap on `[channel.ingress]` `activation_calls`/`deactivation_calls`.
+const MAX_INGRESS_VENDOR_CALLS: usize = 8;
 const MAX_CHANNEL_COMMAND_NAME_BYTES: usize = 64;
 const MAX_CHANNEL_COMMAND_PREFIX_BYTES: usize = 32;
 
@@ -109,11 +111,14 @@ impl<'de> serde::Deserialize<'de> for RouteSuffix {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplyTransport {
-    /// The answer streams to a subscribed client over the durable projection
-    /// pipeline. The host publishes; the channel's adapter is never called for
-    /// a reply, which is why such a channel implements no reply half at all.
+    /// The answer is published progressively: the channel binds a
+    /// `crate::reply::ReplySink` that reconciles its provider toward each
+    /// semantic reply revision (answer growth, reasoning summaries, activity,
+    /// attention, terminal state). Any ingress trust class may declare it —
+    /// a browser session and a webhook vendor stream the same timeline.
     Stream,
-    /// The answer is sent as one or more channel messages. The package owns
+    /// The answer is sent once, as one or more channel messages, from the
+    /// terminal materialization of the same timeline. The package owns
     /// provider-specific rendering and splitting because limits may use
     /// transport-specific units such as UTF-16 code units.
     Message,
@@ -379,20 +384,6 @@ impl ChannelDescriptor {
         if self.connection.is_some() && self.ingress.is_none() {
             return Err(ChannelDescriptorError::ConnectionWithoutInbound);
         }
-        // A `stream` reply forwards the durable projection stream over the
-        // session transport. A webhook vendor has no such stream to consume,
-        // and a channel with no ingress has no run whose answer to stream —
-        // so the declared reply transport must pair with the entrypoint.
-        // Checked outside the ingress block below so the no-ingress case is
-        // rejected too, not silently skipped.
-        if self.reply_transport() == Some(ReplyTransport::Stream)
-            && !self
-                .ingress
-                .as_ref()
-                .is_some_and(|ingress| ingress.verification.is_authenticated_session())
-        {
-            return Err(ChannelDescriptorError::StreamingReplyWithoutSessionIngress);
-        }
         if let Some(connection) = &self.connection {
             connection.validate()?;
         }
@@ -416,6 +407,14 @@ impl ChannelDescriptor {
                     return Err(ChannelDescriptorError::WebhookIngressWithoutRouteSuffix);
                 }
                 _ => {}
+            }
+            // The recipe lists share ONE lifecycle deadline while the host
+            // holds the global lifecycle lock — bound them so a manifest
+            // cannot declare an unbounded activation-time call sequence.
+            if ingress.activation_calls.len() > MAX_INGRESS_VENDOR_CALLS
+                || ingress.deactivation_calls.len() > MAX_INGRESS_VENDOR_CALLS
+            {
+                return Err(ChannelDescriptorError::TooManyIngressVendorCalls);
             }
         }
         for egress in &self.egress {
@@ -652,6 +651,16 @@ pub struct ChannelIngressDescriptor {
     /// Idempotent, best-effort vendor-side unwiring run at deactivation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deregistration: Option<ChannelVendorCallRecipe>,
+    /// Additional idempotent vendor-side surface wiring run at activation,
+    /// after `registration` and in declared order — e.g. publishing the
+    /// channel's declared `commands` to the vendor's native command menu.
+    /// Same recipe grammar, same restricted egress, same fail-closed
+    /// activation semantics as `registration`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activation_calls: Vec<ChannelVendorCallRecipe>,
+    /// Best-effort counterparts run at deactivation, after `deregistration`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deactivation_calls: Vec<ChannelVendorCallRecipe>,
     /// Present for webhook ingress (the mounted route's last path segment);
     /// absent for `authenticated_session` ingress, which mounts no webhook
     /// route. The pairing is enforced by [`ChannelDescriptor::validate`].
@@ -842,23 +851,28 @@ pub enum ChannelDescriptorError {
     #[error("egress target `{host}` declares an invalid path or transfer bound")]
     InvalidEgressConstraint { host: String },
     #[error(
+        "channel ingress activation_calls/deactivation_calls must each declare at most 8 recipes"
+    )]
+    TooManyIngressVendorCalls,
+    #[error(
         "authenticated_session ingress mounts no webhook route and must not declare a route_suffix"
     )]
     SessionIngressWithRouteSuffix,
     #[error("webhook ingress must declare a route_suffix to mount its receiving route")]
     WebhookIngressWithoutRouteSuffix,
-    #[error(
-        "streaming reply mode requires an authenticated-session entrypoint; webhook channels batch"
-    )]
-    StreamingReplyWithoutSessionIngress,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Streaming is a channel capability, not a session-transport privilege:
+    /// the same documented webhook channel validates with either reply
+    /// transport, and the transport decides only which half the binding rule
+    /// demands (`ironclaw_extension_host::entrypoint::check_channel_halves`).
+    // arch-exempt: large_file, one cadence test beside the transport it pins (decomposition follow-up), plan #8007
     #[test]
-    fn stream_reply_transport_requires_the_session_entrypoint() {
+    fn the_reply_transport_is_independent_of_the_ingress_trust_class() {
         let mut channel: ChannelDescriptor =
             toml::from_str(documented_channel_toml()).expect("documented channel deserializes");
         assert_eq!(channel.reply_transport(), Some(ReplyTransport::Message));
@@ -867,13 +881,9 @@ mod tests {
             .as_mut()
             .expect("documented channel declares a reply half")
             .transport = ReplyTransport::Stream;
-        assert!(
-            matches!(
-                channel.validate(),
-                Err(ChannelDescriptorError::StreamingReplyWithoutSessionIngress)
-            ),
-            "a webhook channel must not declare a stream reply transport"
-        );
+        channel
+            .validate()
+            .expect("a webhook channel may declare a stream reply");
 
         let mut session = channel.clone();
         if let Some(ingress) = session.ingress.as_mut() {
@@ -883,20 +893,6 @@ mod tests {
         session
             .validate()
             .expect("a stream reply over the session entrypoint validates");
-
-        // A channel with no ingress has no run whose answer to stream. This
-        // arm is why the check sits outside the `if let Some(ingress)` block:
-        // with it inside, a no-ingress stream declaration validated silently.
-        let mut ingressless = session.clone();
-        ingressless.ingress = None;
-        ingressless.connection = None;
-        assert!(
-            matches!(
-                ingressless.validate(),
-                Err(ChannelDescriptorError::StreamingReplyWithoutSessionIngress)
-            ),
-            "a stream reply with no entrypoint must fail closed"
-        );
     }
 
     #[test]
@@ -1194,6 +1190,37 @@ kind = "authenticated_session"
                 channel.validate().unwrap_err(),
                 ChannelDescriptorError::InvalidCommands,
                 "expected invalid commands: {commands}"
+            );
+        }
+    }
+
+    #[test]
+    fn ingress_vendor_call_lists_are_bounded() {
+        let recipe = ChannelVendorCallRecipe {
+            method: ChannelVendorCallMethod::Post,
+            path: "/wire".to_string(),
+            body: None,
+            body_credentials: Vec::new(),
+        };
+        let mut channel: ChannelDescriptor = toml::from_str(documented_channel_toml()).unwrap();
+        let ingress = channel.ingress.as_mut().expect("fixture declares ingress");
+        ingress.activation_calls = vec![recipe.clone(); 8];
+        ingress.deactivation_calls = vec![recipe.clone(); 8];
+        channel.validate().unwrap();
+
+        for oversize in [true, false] {
+            let mut channel: ChannelDescriptor = toml::from_str(documented_channel_toml()).unwrap();
+            let ingress = channel.ingress.as_mut().expect("fixture declares ingress");
+            let list = if oversize {
+                &mut ingress.activation_calls
+            } else {
+                &mut ingress.deactivation_calls
+            };
+            *list = vec![recipe.clone(); 9];
+            assert_eq!(
+                channel.validate().unwrap_err(),
+                ChannelDescriptorError::TooManyIngressVendorCalls,
+                "a ninth recipe must fail validation (activation half: {oversize})"
             );
         }
     }

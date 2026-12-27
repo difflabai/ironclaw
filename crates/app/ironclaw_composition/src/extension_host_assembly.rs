@@ -31,6 +31,40 @@ use ironclaw_product_contracts::account_setup::AccountConnectionStatusSource;
 use ironclaw_product_contracts::admin_users::AdminUserService;
 use ironclaw_product_contracts::delivery::ChannelDeliveryResolver;
 
+/// The deployment's public web app origin — the SAME variable that already
+/// builds Reborn's OAuth callback URLs (resolved for that purpose by
+/// `ironclaw_cli`'s `webui_public_base_url_from_env`). Reused deliberately
+/// rather than introducing a second "what is our public host" setting: a
+/// deployment whose OAuth callbacks work is exactly one whose connect link
+/// resolves. Unset (the local-dev default, where Reborn falls back to the
+/// bound listener address) keeps the notice at its static, link-free text
+/// rather than advertising an unreachable loopback URL into a channel.
+const CONNECT_LINK_BASE_URL_ENV: &str = "IRONCLAW_REBORN_WEBUI_BASE_URL";
+
+/// Interpret `IRONCLAW_REBORN_WEBUI_BASE_URL` exactly as the OAuth path does
+/// (`ironclaw_cli::commands::serve_sso`'s `non_empty_env` + `normalize_base_url`):
+/// trim whitespace, strip trailing slashes, and treat a value that is empty
+/// afterwards as unset. Without the blank filter, `IRONCLAW_REBORN_WEBUI_BASE_URL=`
+/// in a deployment's `.env` resolves to `Some("")` and the notice advertises the
+/// relative path `/chat?connect=<extension>` into a customer conversation. The OAuth
+/// consumer *fails startup* on a blank value; this consumer has a working
+/// link-free fallback, so it ships dark instead — the two agree on what the
+/// variable means, and differ only in what an unusable value costs.
+///
+/// Shared with the lifecycle surfaces' device-link guidance
+/// (`ironclaw_extension_manager::install_guidance::personal_setup_link`), which
+/// treats an unset origin the same way: keep the link-free copy rather than
+/// advertise a relative path into a conversation.
+pub(crate) fn connect_link_base_url_from_env() -> Option<String> {
+    let raw = std::env::var(CONNECT_LINK_BASE_URL_ENV).ok()?; // silent-ok: optional public-origin env read; unset keeps the notice link-free
+    normalize_connect_link_base_url(&raw)
+}
+
+fn normalize_connect_link_base_url(raw: &str) -> Option<String> {
+    let normalized = raw.trim().trim_end_matches('/');
+    (!normalized.is_empty()).then(|| normalized.to_string())
+}
+
 pub(crate) struct BackendExtensionHostAssemblyInput {
     pub(crate) binder: ExtensionLaneToolBinder,
     pub(crate) native_factories: Vec<Arc<dyn ironclaw_extension_host::NativeExtensionFactory>>,
@@ -375,6 +409,17 @@ pub(crate) struct ChannelHostAssemblyWiring {
     pub(crate) blocked_auth_prompts: Option<Arc<dyn BlockedAuthPromptSource>>,
     pub(crate) auth_flow_cancel: Option<Arc<dyn BlockedAuthFlowCanceller>>,
     pub(crate) run_delivery_settings: RunDeliverySettings,
+    /// The process-wide safe reply projection every run's document lives in;
+    /// the publication service built here reads it, the runtime's milestone
+    /// sink writes it.
+    pub(crate) reply_projection: Arc<ironclaw_assistant::projection::reply::ReplyProjection>,
+    /// The deployment's authenticated-session channel (host-owned reply), if
+    /// any: registered as a publication target for every run.
+    pub(crate) session_reply_channel: Option<ironclaw_host_api::ids::ExtensionId>,
+    /// Whether this call starts the coordinator's reply publication lane.
+    /// Production always does; a test-harness composition defers so the one
+    /// start carries the harness's own kernel handles (input doc).
+    pub(crate) start_reply_publication: bool,
     pub(crate) admin_users: Arc<dyn AdminUserService>,
 }
 
@@ -390,6 +435,7 @@ pub(crate) struct RuntimeExtensionHostAssemblyWiring<'a> {
     pub(crate) auth_challenges: Option<Arc<dyn AuthChallengeProvider>>,
     pub(crate) outbound_delivery_targets: Option<&'a Arc<MutableOutboundDeliveryTargetRegistry>>,
     pub(crate) local_runtime: Option<&'a RebornRuntimeStores>,
+    pub(crate) reply_projection: Arc<ironclaw_assistant::projection::reply::ReplyProjection>,
 }
 
 pub(crate) struct ChannelHostAssemblySource {
@@ -403,6 +449,7 @@ pub(crate) struct ChannelHostAssemblySource {
     pub(crate) outbound_state: Arc<dyn ironclaw_outbound::OutboundStateStorePort>,
     pub(crate) delivered_gate_routes: Arc<dyn ironclaw_outbound::DeliveredGateRouteStore>,
     pub(crate) outbound_preferences: Arc<dyn ironclaw_outbound::CommunicationPreferenceRepository>,
+    pub(crate) notification_inbox: Arc<dyn ironclaw_notifications::NotificationInboxStorePort>,
     /// Durable outcome record for proactive (trigger-fired) deliveries; the
     /// workflow factory wires it into every per-extension triggered driver.
     pub(crate) triggered_delivery_store: Arc<dyn ironclaw_outbound::TriggeredRunDeliveryStore>,
@@ -448,6 +495,7 @@ fn channel_host_source(services: &RebornRuntimeStores) -> Option<ChannelHostAsse
         outbound_state: Arc::clone(&services.outbound_state),
         delivered_gate_routes: Arc::clone(&services.delivered_gate_routes),
         outbound_preferences: Arc::clone(&services.outbound_preferences),
+        notification_inbox: Arc::clone(&services.notification_inbox),
         triggered_delivery_store: Arc::clone(&services.triggered_run_delivery),
         outbound_delivery_targets: Arc::clone(&services.outbound_delivery_targets)
             as Arc<dyn ironclaw_outbound::OutboundDeliveryTargetProvider>,
@@ -510,6 +558,9 @@ pub(crate) fn start_channel_host(
         auth_flow_cancel,
         run_delivery_settings,
         admin_users,
+        reply_projection,
+        session_reply_channel,
+        start_reply_publication,
     } = wiring;
     let ChannelHostAssemblySource {
         generic_host,
@@ -521,6 +572,7 @@ pub(crate) fn start_channel_host(
         outbound_state,
         delivered_gate_routes,
         outbound_preferences,
+        notification_inbox,
         triggered_delivery_store,
         outbound_delivery_targets,
         identity_lookup,
@@ -529,6 +581,26 @@ pub(crate) fn start_channel_host(
         channel_config,
         channel_pairing,
     } = source;
+    // Reply publication is the coordinator's own progressive lane (sole
+    // writer of the attempt aggregate) and starts exactly when a coordinator
+    // exists. The terminal facts come from the turn kernel and the thread
+    // service; a sink's stop request becomes an ordinary cancel; gate
+    // attention is enriched from the approval and auth prompt sources every
+    // other channel surface uses.
+    if start_reply_publication && let Some(coordinator) = delivery_coordinator.as_ref() {
+        use ironclaw_assistant::{ReplyPublicationSettings, ReplyPublicationWiring};
+        // A second start is refused by the coordinator (first wiring wins).
+        _ = coordinator.start_reply_publication(ReplyPublicationWiring {
+            projection: Arc::clone(&reply_projection),
+            turn_coordinator: Arc::clone(&turn_coordinator),
+            thread_service: Arc::clone(&thread_service),
+            approval_context: approval_context.clone(),
+            blocked_auth_prompts: blocked_auth_prompts.clone(),
+            project_filesystem: Arc::clone(project_filesystem),
+            session_channel: session_reply_channel,
+            settings: ReplyPublicationSettings::default(),
+        });
+    }
     let delivery = delivery_coordinator.clone().map(|coordinator| {
         ironclaw_assistant::ChannelWorkflowDeliveryServices {
             coordinator,
@@ -536,7 +608,6 @@ pub(crate) fn start_channel_host(
             route_store: Arc::clone(delivered_gate_routes),
             communication_preferences: Arc::clone(outbound_preferences),
             delivery_targets: Arc::clone(outbound_delivery_targets),
-            project_filesystem: Arc::clone(project_filesystem),
             approval_context,
             blocked_auth_prompts,
             auth_flow_cancel,
@@ -554,6 +625,7 @@ pub(crate) fn start_channel_host(
             llm_config: llm_config.map(|service| service as _),
             approval_interaction,
             auth_interaction,
+            notification_inbox: Some(Arc::clone(notification_inbox)),
             identity: ironclaw_assistant::ChannelWorkflowIdentity {
                 tenant_id: identity.tenant_id.clone(),
                 agent_id: identity.agent_id.clone(),
@@ -577,6 +649,7 @@ pub(crate) fn start_channel_host(
         dm_targets: Some(Arc::clone(dm_targets)),
         channel_pairing: channel_pairing.clone(),
         admin_users,
+        connect_link_base_url: connect_link_base_url_from_env(),
     });
     StartedChannelHost {
         assembly,
@@ -600,6 +673,7 @@ pub(crate) async fn build_runtime_channel_host(
         auth_challenges,
         outbound_delivery_targets,
         local_runtime,
+        reply_projection,
     } = wiring;
     let source = channel_host_source(services)?;
     let approval_context = Some(Arc::new(
@@ -636,6 +710,9 @@ pub(crate) async fn build_runtime_channel_host(
             auth_flow_cancel,
             run_delivery_settings: ironclaw_assistant::triggered_run_delivery_settings(),
             admin_users,
+            reply_projection,
+            session_reply_channel: services.session_reply_channel.clone(),
+            start_reply_publication: services.start_reply_publication_at_build,
         },
     );
     let assembly = Arc::clone(&started.assembly);
@@ -682,4 +759,30 @@ pub(crate) fn start_channel_host_from_stores(
 ) -> Option<Arc<ironclaw_extension_host::channel_host::GenericChannelHostAssembly>> {
     let source = channel_host_source(services)?;
     Some(start_channel_host(&source, wiring).assembly)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_connect_link_base_url;
+
+    /// #7682: a blank or whitespace-only `IRONCLAW_REBORN_WEBUI_BASE_URL`
+    /// (`IRONCLAW_REBORN_WEBUI_BASE_URL=` in a deployment `.env`) must resolve
+    /// to `None`, not `Some("")` — the latter appends the relative link
+    /// "Or connect directly: /chat?connect=<extension>" to a notice posted into a
+    /// customer conversation. Normalization matches the OAuth consumer's.
+    #[test]
+    fn connect_link_base_url_normalization_matches_the_oauth_consumer() {
+        assert_eq!(normalize_connect_link_base_url(""), None);
+        assert_eq!(normalize_connect_link_base_url("   "), None);
+        assert_eq!(normalize_connect_link_base_url("/"), None);
+        assert_eq!(normalize_connect_link_base_url(" / "), None);
+        assert_eq!(
+            normalize_connect_link_base_url(" https://app.example.com/ "),
+            Some("https://app.example.com".to_string())
+        );
+        assert_eq!(
+            normalize_connect_link_base_url("https://app.example.com"),
+            Some("https://app.example.com".to_string())
+        );
+    }
 }

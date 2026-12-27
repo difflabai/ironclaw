@@ -35,6 +35,10 @@ use crate::ProjectionUpdateRef;
 pub enum TriggeredRunDeliveryOutcomeKind {
     /// The final reply (or gate prompt) was delivered successfully.
     Delivered,
+    /// The provider accepted the notification, but the durable terminal
+    /// `Delivered` confirmation could not be committed. The provider must not
+    /// be retried, and callers must not present this as confirmed delivery.
+    Unconfirmed,
     /// No default communication target is configured for this creator.
     NoDefaultConfigured,
     /// The resolved target is unavailable or rejected the delivery.
@@ -46,6 +50,9 @@ pub enum TriggeredRunDeliveryOutcomeKind {
     Failed,
     /// Delivery was skipped (e.g. run was already delivered, empty result).
     Skipped,
+    /// Execution intentionally produced no result and ordinary result delivery
+    /// was suppressed before transport dispatch.
+    Suppressed,
 }
 
 /// Sanitized delivery outcome keyed by run id.
@@ -86,6 +93,10 @@ pub struct TriggeredRunDeliveryRequest {
     pub project_scoped: bool,
     /// The trigger prompt; its first line becomes the short footer label.
     pub prompt: String,
+    /// Whether this run can intentionally settle without a deliverable result.
+    /// The notifier uses this only to wait long enough to distinguish that
+    /// outcome from a missing notification-channel configuration.
+    pub result_delivery: ironclaw_host_api::execution_policy::ResultDeliveryPolicy,
 }
 
 /// One permanently failed trigger fire that never produced a run.
@@ -215,6 +226,7 @@ mod tests {
     fn all_outcome_kinds_serialize_as_snake_case() {
         let cases = [
             (TriggeredRunDeliveryOutcomeKind::Delivered, "delivered"),
+            (TriggeredRunDeliveryOutcomeKind::Unconfirmed, "unconfirmed"),
             (
                 TriggeredRunDeliveryOutcomeKind::NoDefaultConfigured,
                 "no_default_configured",
@@ -226,6 +238,7 @@ mod tests {
             (TriggeredRunDeliveryOutcomeKind::Denied, "denied"),
             (TriggeredRunDeliveryOutcomeKind::Failed, "failed"),
             (TriggeredRunDeliveryOutcomeKind::Skipped, "skipped"),
+            (TriggeredRunDeliveryOutcomeKind::Suppressed, "suppressed"),
         ];
         for (outcome, expected) in cases {
             let serialized = serde_json::to_string(&outcome).expect("serialize outcome");

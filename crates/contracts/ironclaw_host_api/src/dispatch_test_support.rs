@@ -24,10 +24,13 @@ use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
 
-use crate::dispatch::{CapabilityDispatchResult, CapabilityDispatcher, DispatchError};
+use crate::dispatch::{
+    CapabilityDispatchResult, CapabilityDispatcher, DispatchAuthRequirement, DispatchError,
+};
 use crate::{
     Timestamp,
     authorized::Authorized,
+    capability::CapabilityDescriptor,
     ids::{RunId, UserId},
     invocation::{Actor, Invocation, InvocationOrigin},
     lane::RuntimeLane,
@@ -41,6 +44,7 @@ pub struct AuthorizedDispatchRecord {
     pub run_id: Option<RunId>,
     pub mounts: Option<MountView>,
     pub invocation: Invocation,
+    pub descriptor: Option<CapabilityDescriptor>,
     pub lane: RuntimeLane,
     pub resource_reservation: Option<ResourceReservation>,
     pub deadline: Timestamp,
@@ -99,8 +103,11 @@ impl TestDispatcher {
         Self::responding(|request, _| {
             Err(DispatchError::AuthRequired {
                 capability: request.invocation.capability.clone(),
-                required_secrets: Vec::new(),
-                credential_requirements: Vec::new(),
+                requirement: Box::new(DispatchAuthRequirement {
+                    required_secrets: Vec::new(),
+                    credential_requirements: Vec::new(),
+                    model_visible_cause: None,
+                }),
             })
         })
     }
@@ -150,7 +157,7 @@ impl CapabilityDispatcher for TestDispatcher {
     ) -> Result<CapabilityDispatchResult, DispatchError> {
         let deadline = authorized.deadline();
         let record = match authorized.into_parts(chrono::Utc::now()) {
-            Ok((invocation, lane, mounts, resource_reservation)) => {
+            Ok((invocation, descriptor, lane, mounts, resource_reservation)) => {
                 let authenticated_actor_user_id = match &invocation.actor {
                     Actor::Sealed(user_id) => Some(user_id.clone()),
                     Actor::System => None,
@@ -168,6 +175,7 @@ impl CapabilityDispatcher for TestDispatcher {
                     authenticated_actor_user_id,
                     run_id,
                     mounts,
+                    descriptor,
                     invocation,
                     lane,
                     resource_reservation,
@@ -224,8 +232,11 @@ mod tests {
     fn auth_required_err(cap: &str) -> DispatchError {
         DispatchError::AuthRequired {
             capability: CapabilityId::new(cap).unwrap(),
-            required_secrets: Vec::new(),
-            credential_requirements: Vec::new(),
+            requirement: Box::new(DispatchAuthRequirement {
+                required_secrets: Vec::new(),
+                credential_requirements: Vec::new(),
+                model_visible_cause: None,
+            }),
         }
     }
 
@@ -293,8 +304,11 @@ mod tests {
             if idx == 0 && req.invocation.capability.as_str() == "test.first" {
                 Err(DispatchError::AuthRequired {
                     capability: req.invocation.capability.clone(),
-                    required_secrets: Vec::new(),
-                    credential_requirements: Vec::new(),
+                    requirement: Box::new(DispatchAuthRequirement {
+                        required_secrets: Vec::new(),
+                        credential_requirements: Vec::new(),
+                        model_visible_cause: None,
+                    }),
                 })
             } else {
                 Err(DispatchError::UnknownCapability {

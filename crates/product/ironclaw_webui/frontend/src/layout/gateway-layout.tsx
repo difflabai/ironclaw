@@ -1,8 +1,13 @@
-// @ts-nocheck
 import { Navigate, Outlet, useLocation, useNavigate } from "react-router";
-import { useInterfaceTheme } from "../design-system/theme";
+import {
+  useInterfaceTheme,
+  type InterfaceTheme,
+} from "../design-system/theme";
 import { useGatewayStatus } from "../hooks/useGatewayStatus";
-import { useNotifications } from "../hooks/useNotifications";
+import {
+  useNotifications,
+  type NotificationProfile,
+} from "../hooks/useNotifications";
 import { useLlmProviders } from "../pages/settings/hooks/useLlmProviders";
 import { shouldRouteToOnboarding } from "../lib/onboarding-gate";
 import {
@@ -11,8 +16,6 @@ import {
 } from "../lib/sidebar-active-thread";
 import { useSidebar } from "../hooks/useSidebar";
 import { useT } from "../lib/i18n";
-import { toast } from "../lib/toast";
-import { deleteThreadErrorMessage } from "../lib/thread-errors";
 import { useThreads } from "../pages/chat/hooks/useThreads";
 import { Sidebar } from "../components/sidebar";
 import { PageHeader } from "../components/page-header";
@@ -31,6 +34,39 @@ const CommandPalette = React.lazy(() =>
   }))
 );
 
+export type GatewayOutletContext = {
+  gatewayStatus: ReturnType<typeof useGatewayStatus>["data"];
+  gatewayStatusQuery: ReturnType<typeof useGatewayStatus>;
+  currentUser: NotificationProfile | null;
+  workspaceRequiresScopedProjection: boolean;
+  isChecking: boolean;
+  isAdmin: boolean;
+  regressionArtifactExportEnabled: boolean;
+  globalAutoApproveEnabled: boolean;
+  threadsState: ReturnType<typeof useThreads>;
+  pendingRenderedNotification: ReturnType<
+    typeof useNotifications
+  >["pendingRenderedNotification"];
+  onNotificationRendered: ReturnType<
+    typeof useNotifications
+  >["acknowledgeRenderedNotification"];
+  setHeaderStatus: React.Dispatch<React.SetStateAction<React.ReactNode>>;
+  theme: InterfaceTheme;
+  setTheme: (theme: InterfaceTheme) => void;
+};
+
+type GatewayLayoutProps = {
+  token: string;
+  profile: NotificationProfile | null;
+  isChecking?: boolean;
+  isAdmin: boolean;
+  rebornProjectsEnabled?: boolean;
+  workspaceRequiresScopedProjection?: boolean;
+  regressionArtifactExportEnabled?: boolean;
+  globalAutoApproveEnabled?: boolean;
+  onSignOut: () => void;
+};
+
 export function GatewayLayout({
   token,
   profile,
@@ -41,7 +77,7 @@ export function GatewayLayout({
   regressionArtifactExportEnabled = false,
   globalAutoApproveEnabled = false,
   onSignOut,
-}) {
+}: GatewayLayoutProps) {
   const t = useT();
   const { theme, setTheme, toggleTheme } = useInterfaceTheme();
   const statusQuery = useGatewayStatus(token);
@@ -58,13 +94,12 @@ export function GatewayLayout({
   const notificationsState = useNotifications({
     profile,
     enabled: Boolean(token),
-    activeThreadId: activeRouteThreadId,
   });
   const sidebar = useSidebar({
     onNewChat: () => threadsState.setActiveThreadId(null),
   });
   const status = statusQuery.data;
-  const [headerStatus, setHeaderStatus] = React.useState(null);
+  const [headerStatus, setHeaderStatus] = React.useState<React.ReactNode>(null);
 
   // First-run gate: with no LLM provider configured yet, route to the welcome
   // screen so the user picks one before hitting a dead chat. Settings stays
@@ -108,17 +143,12 @@ export function GatewayLayout({
   const handleDeleteThread = React.useCallback(
     async (threadId) => {
       const wasActive = activeRouteThreadId === threadId;
-      try {
-        await threadsState.deleteThread(threadId);
-        if (wasActive) {
-          navigate("/chat", { replace: true });
-        }
-      } catch (error) {
-        console.error("Failed to delete thread:", error);
-        toast(deleteThreadErrorMessage(error, t), { tone: "error" });
+      await threadsState.deleteThread(threadId);
+      if (wasActive) {
+        navigate("/chat", { replace: true });
       }
     },
-    [activeRouteThreadId, navigate, threadsState, t]
+    [activeRouteThreadId, navigate, threadsState]
   );
   if (needsOnboarding && !onboardingExempt) {
     return (<Navigate to="/welcome" replace />);
@@ -189,6 +219,10 @@ export function GatewayLayout({
               regressionArtifactExportEnabled,
               globalAutoApproveEnabled,
               threadsState: routeThreadsState,
+              pendingRenderedNotification:
+                notificationsState.pendingRenderedNotification,
+              onNotificationRendered:
+                notificationsState.acknowledgeRenderedNotification,
               setHeaderStatus,
               theme,
               setTheme,

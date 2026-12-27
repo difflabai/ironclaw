@@ -16,6 +16,7 @@
 //! `pub use` re-exports — that was the noisy "speculative public API" pattern
 //! the boundary tests are designed to prevent.
 
+pub mod after_turn_hooks;
 pub mod after_turn_memory;
 pub mod app_loop_family;
 pub mod driver_registry;
@@ -43,6 +44,7 @@ pub mod planned_driver_factory;
 pub mod production_readiness;
 pub mod runtime;
 pub mod steering_reconcile;
+pub(crate) mod structured_finalization;
 pub mod subagent;
 pub mod text_loop_driver;
 pub mod trace_capture;

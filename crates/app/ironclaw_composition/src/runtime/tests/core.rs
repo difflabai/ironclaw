@@ -18,6 +18,33 @@ use crate::test_support::{TEST_SESSION_EXTENSION_ID, with_test_authenticated_ses
 use async_trait::async_trait;
 use chrono::Utc;
 use ironclaw_auth::{GOOGLE_CALENDAR_EVENTS_SCOPE, GOOGLE_CALENDAR_READONLY_SCOPE};
+use ironclaw_event_log::{
+    EventError, EventSink, NonBlockingEventSink, RuntimeEvent, RuntimeEventKind,
+};
+
+#[derive(Default)]
+struct OverloadedEventSink {
+    attempted_events: StdMutex<Vec<RuntimeEvent>>,
+}
+
+#[async_trait]
+impl EventSink for OverloadedEventSink {
+    async fn emit(&self, event: RuntimeEvent) -> Result<(), EventError> {
+        NonBlockingEventSink::try_emit(self, event)
+    }
+}
+
+impl NonBlockingEventSink for OverloadedEventSink {
+    fn try_emit(&self, event: RuntimeEvent) -> Result<(), EventError> {
+        self.attempted_events
+            .lock()
+            .expect("attempted event recording mutex is not poisoned")
+            .push(event);
+        Err(EventError::Sink {
+            reason: "injected saturated observability queue".to_string(),
+        })
+    }
+}
 
 #[derive(Default)]
 struct SlackDmOpenNetworkEgress {
@@ -720,8 +747,8 @@ use ironclaw_assistant::{
 use ironclaw_extension_contracts::state::{InstallationState, LifecyclePublicState};
 use ironclaw_host_api::ids::ProjectId;
 use ironclaw_host_api::turn::{
-    AcceptedMessageRef, IdempotencyKey, LoopResultRef, ReplyTargetBindingRef,
-    SanitizedCancelReason, SourceBindingRef, TurnActor, TurnId, TurnRunId, TurnScope, TurnStatus,
+    AcceptedMessageRef, IdempotencyKey, LoopResultRef, SanitizedCancelReason, TurnActor, TurnId,
+    TurnRunId, TurnScope, TurnStatus,
 };
 use ironclaw_host_api::{
     ids::{
@@ -751,6 +778,10 @@ use ironclaw_loop_host::{
 use ironclaw_product_contracts::inbound_requests::{
     ProductCreateThreadRequest, ProductListAutomationsRequest, ProductResolveGateRequest,
     ProductSetupExtensionRequest, ProductSubmitTurnRequest,
+};
+use ironclaw_product_contracts::notification_inbox::{
+    NOTIFICATIONS_ARCHIVE_COMMAND, NOTIFICATIONS_MARK_READ_COMMAND, NOTIFICATIONS_VIEW,
+    ProductListNotificationsResponse, ProductNotificationMutationRequest,
 };
 use ironclaw_product_contracts::operator_llm::{
     LlmConfigService, SetUserModelPolicyRequest, SetUserModelPreferenceRequest,
@@ -1003,6 +1034,7 @@ async fn standalone_cli_send_uses_saved_user_model_preference() {
                     "workspace-default".to_string(),
                     "preferred-model".to_string(),
                 ],
+                model_entries: Some(Vec::new()),
             },
         )
         .await
@@ -1232,7 +1264,10 @@ impl HostManagedModelGateway for SandboxShellCallingGateway {
                 turn_id: Some("provider-turn-shell".to_string()),
                 id: "shell-call-1".to_string(),
                 name: shell_tool.name,
-                arguments: serde_json::json!({"command": "printf railway-sandbox-marker"}),
+                arguments: serde_json::json!({
+                    "command": "printf railway-sandbox-marker",
+                    "credential_contexts": []
+                }),
                 response_reasoning: None,
                 reasoning: None,
                 signature: None,
@@ -1990,6 +2025,9 @@ fn nearai_gateway_test_request() -> HostManagedModelRequest {
         fallback_index: 0,
         run_id: TurnRunId::new(),
         turn_id: TurnId::new(),
+        thread_id: None,
+        tool_choice: None,
+        response_format: None,
     }
 }
 
@@ -2231,6 +2269,7 @@ async fn root_llm_gateway_bootstraps_nearai_session_token_from_env() {
             failover_cooldown_secs: 300,
             failover_cooldown_threshold: 3,
             smart_routing_cascade: false,
+            unsupported_params: Vec::new(),
         },
         provider: None,
         bedrock: None,
@@ -2298,6 +2337,7 @@ async fn runtime_nearai_mcp_bootstraps_from_nearai_session_token() {
             failover_cooldown_secs: 300,
             failover_cooldown_threshold: 3,
             smart_routing_cascade: false,
+            unsupported_params: Vec::new(),
         },
         provider: None,
         bedrock: None,
@@ -2409,6 +2449,7 @@ async fn runtime_nearai_mcp_bootstraps_from_stored_nearai_api_key() {
             failover_cooldown_secs: 300,
             failover_cooldown_threshold: 3,
             smart_routing_cascade: false,
+            unsupported_params: Vec::new(),
         },
         provider: None,
         bedrock: None,
@@ -2560,6 +2601,7 @@ async fn runtime_nearai_mcp_prebuild_api_key_is_not_replaced_by_stored_key() {
             failover_cooldown_secs: 300,
             failover_cooldown_threshold: 3,
             smart_routing_cascade: false,
+            unsupported_params: Vec::new(),
         },
         provider: None,
         bedrock: None,
@@ -2693,6 +2735,7 @@ async fn wrap_swappable_gateway_applies_provider_factory() {
             failover_cooldown_secs: 300,
             failover_cooldown_threshold: 3,
             smart_routing_cascade: false,
+            unsupported_params: Vec::new(),
         },
         provider: None,
         bedrock: None,
@@ -2800,6 +2843,7 @@ fn dead_endpoint_nearai_config(session_path: std::path::PathBuf) -> ironclaw_llm
             failover_cooldown_secs: 300,
             failover_cooldown_threshold: 3,
             smart_routing_cascade: false,
+            unsupported_params: Vec::new(),
         },
         provider: None,
         bedrock: None,
@@ -4196,7 +4240,7 @@ async fn hosted_mcp_activation_stays_pending_until_preparation_completes() {
 }
 
 #[tokio::test]
-async fn cancel_run_propagates_to_subagent_children() {
+async fn cancel_run_propagates_to_children_when_event_sink_is_unavailable() {
     let root = tempfile::tempdir().expect("tempdir");
     let gateway = Arc::new(RecordingGateway {
         reply: "unused".to_string(),
@@ -4217,7 +4261,10 @@ async fn cancel_run_propagates_to_subagent_children() {
     })
     .with_model_gateway_override(gateway);
 
-    let runtime = build_reborn_runtime(input).await.expect("runtime builds");
+    let mut runtime = build_reborn_runtime(input).await.expect("runtime builds");
+    let overloaded_event_sink = Arc::new(OverloadedEventSink::default());
+    let event_sink: Arc<dyn NonBlockingEventSink> = overloaded_event_sink.clone();
+    runtime.runtime_event_sink = event_sink;
     stop_turn_runner_worker_for_manual_state_test(&runtime).await;
     let conversation = runtime.new_conversation().await.expect("conversation");
     let parent_scope = runtime.turn_scope_for(&conversation.0);
@@ -4225,12 +4272,12 @@ async fn cancel_run_propagates_to_subagent_children() {
     let parent = runtime
         .turn_coordinator
         .submit_turn(SubmitTurnRequest {
+            subagent_activation_provenance: None,
             requested_model: None,
+            output_contract: None,
             scope: parent_scope.clone(),
             actor: actor.clone(),
             accepted_message_ref: AcceptedMessageRef::new("msg:cancel-parent").unwrap(),
-            source_binding_ref: SourceBindingRef::new("source:cancel-parent").unwrap(),
-            reply_target_binding_ref: ReplyTargetBindingRef::new("reply:cancel-parent").unwrap(),
             requested_run_profile: None,
             idempotency_key: IdempotencyKey::new("cancel-parent").unwrap(),
             received_at: Utc::now(),
@@ -4262,9 +4309,8 @@ async fn cancel_run_propagates_to_subagent_children() {
                 child_scope: child_scope.clone(),
                 actor,
                 accepted_message_ref: AcceptedMessageRef::new("msg:cancel-child").unwrap(),
-                source_binding_ref: SourceBindingRef::new("source:cancel-child").unwrap(),
-                reply_target_binding_ref: ReplyTargetBindingRef::new("reply:cancel-child").unwrap(),
                 requested_run_profile: None,
+                output_contract: None,
                 idempotency_key: IdempotencyKey::new("cancel-child").unwrap(),
                 received_at: Utc::now(),
                 requested_run_id: None,
@@ -4306,6 +4352,7 @@ async fn cancel_run_propagates_to_subagent_children() {
     runtime
         .thread_service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: runtime.thread_scope.clone(),
             thread_id: parent_scope.thread_id.clone(),
             turn_run_id: parent_run_id.to_string(),
@@ -4363,6 +4410,24 @@ async fn cancel_run_propagates_to_subagent_children() {
         .await
         .expect("child state");
     assert_eq!(child_state.status, TurnStatus::Cancelled);
+
+    {
+        let cancellation_events = overloaded_event_sink
+            .attempted_events
+            .lock()
+            .expect("attempted event recording mutex is not poisoned");
+        assert_eq!(
+            cancellation_events.len(),
+            2,
+            "parent and child cancellation events must both be attempted"
+        );
+        assert!(
+            cancellation_events
+                .iter()
+                .all(|event| event.kind == RuntimeEventKind::LoopCancelled),
+            "the best-effort cancellation path must emit only the expected cancellation records"
+        );
+    }
 
     runtime.shutdown().await.expect("runtime shutdown");
 }
@@ -5956,6 +6021,537 @@ async fn query_product_surface_page(
     })
 }
 
+#[tokio::test]
+async fn production_product_surface_uses_the_durable_notification_inbox() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let storage_root = root.path().join("standalone");
+    let gateway: Arc<dyn HostManagedModelGateway> = Arc::new(RecordingGateway {
+        reply: "notification composition".to_string(),
+        requests: Arc::new(StdMutex::new(Vec::new())),
+    });
+    let runtime_input = || {
+        RebornRuntimeInput::from_build_input(
+            crate::deployment::local_filesystem_build_input(
+                "runtime-notification-owner",
+                storage_root.clone(),
+            )
+            .with_runtime_policy(standalone_runtime_policy()),
+        )
+        .with_identity(RebornRuntimeIdentity {
+            tenant_id: "runtime-notification-tenant".to_string(),
+            agent_id: "runtime-notification-agent".to_string(),
+            source_binding_id: "runtime-notification-source".to_string(),
+            reply_target_binding_id: "runtime-notification-reply".to_string(),
+        })
+        .with_model_gateway_override(Arc::clone(&gateway))
+    };
+    let runtime = tokio::time::timeout(
+        PRODUCTION_SHAPED_BUILD_TIMEOUT,
+        build_reborn_runtime(runtime_input()),
+    )
+    .await
+    .expect("runtime build does not time out")
+    .expect("runtime builds");
+    let caller = ProductSurfaceCaller::new(
+        TenantId::new("runtime-notification-tenant").expect("tenant"),
+        UserId::new("runtime-notification-owner").expect("user"),
+        Some(AgentId::new("runtime-notification-agent").expect("agent")),
+        None,
+    );
+    let thread_id = ThreadId::new("runtime-notification-thread").expect("thread");
+    let turn_run_id = TurnRunId::new();
+    tokio::time::timeout(
+        RUNTIME_POLL_TIMEOUT,
+        runtime
+            .notification_inbox
+            .publish(ironclaw_notifications::PublishNotificationRequest {
+                id: ironclaw_notifications::NotificationId::new("runtime-notification-1")
+                    .expect("notification id"),
+                recipient: ironclaw_notifications::NotificationRecipient {
+                    tenant_id: caller.tenant_id.clone(),
+                    user_id: caller.user_id.clone(),
+                },
+                kind: ironclaw_notifications::NotificationKind::ApprovalRequired,
+                severity: ironclaw_notifications::NotificationSeverity::Warning,
+                source: ironclaw_notifications::NotificationSource {
+                    thread_id: Some(thread_id.clone()),
+                    turn_run_id: Some(turn_run_id),
+                    lifecycle_ref: Some(
+                        ironclaw_notifications::LifecycleRef::new("runtime-notification-gate")
+                            .expect("lifecycle ref"),
+                    ),
+                    credential_providers: Vec::new(),
+                },
+                action: ironclaw_notifications::NotificationAction::OpenThread { thread_id },
+                initial_state: ironclaw_notifications::NotificationInitialState::Open,
+                occurred_at: Utc::now(),
+            }),
+    )
+    .await
+    .expect("notification publish does not time out")
+    .expect("persist notification through production store");
+
+    let bundle = runtime.product_surface(None).expect("product surface");
+    let initial_page = tokio::time::timeout(
+        RUNTIME_POLL_TIMEOUT,
+        query_product_surface_page(
+            bundle.as_ref(),
+            caller.clone(),
+            RebornViewQuery {
+                view_id: NOTIFICATIONS_VIEW.id.to_string(),
+                params: serde_json::json!({ "limit": 10 }),
+                cursor: None,
+            },
+        ),
+    )
+    .await
+    .expect("notification list does not time out")
+    .expect("list notification through production product surface");
+    let initial: ProductListNotificationsResponse =
+        serde_json::from_value(initial_page.payload).expect("notification response");
+    assert_eq!(initial.notifications.len(), 1);
+    assert_eq!(initial.notifications[0].id, "runtime-notification-1");
+    assert_eq!(
+        initial.notifications[0].turn_run_id,
+        Some(turn_run_id.to_string())
+    );
+    assert_eq!(initial.unread_count, 1);
+
+    let malformed_limit = query_product_surface_page(
+        bundle.as_ref(),
+        caller.clone(),
+        RebornViewQuery {
+            view_id: NOTIFICATIONS_VIEW.id.to_string(),
+            params: serde_json::json!({ "limit": "ten" }),
+            cursor: None,
+        },
+    )
+    .await
+    .expect_err("a malformed notification limit is rejected at the product boundary");
+    assert_eq!(
+        malformed_limit.code,
+        ProductSurfaceErrorCode::InvalidRequest
+    );
+    assert_eq!(malformed_limit.kind, ProductSurfaceErrorKind::Validation);
+
+    let invalid_limit = query_product_surface_page(
+        bundle.as_ref(),
+        caller.clone(),
+        RebornViewQuery {
+            view_id: NOTIFICATIONS_VIEW.id.to_string(),
+            params: serde_json::json!({ "limit": 0 }),
+            cursor: None,
+        },
+    )
+    .await
+    .expect_err("an invalid notification limit is rejected at the product boundary");
+    assert_eq!(invalid_limit.code, ProductSurfaceErrorCode::InvalidRequest);
+
+    let missing = invoke_product_command(
+        bundle.as_ref(),
+        caller.clone(),
+        NOTIFICATIONS_MARK_READ_COMMAND,
+        ProductNotificationMutationRequest {
+            notification_id: "runtime-notification-missing".to_string(),
+        },
+    )
+    .await
+    .expect_err("a missing notification is a typed product miss");
+    assert_eq!(missing.code, ProductSurfaceErrorCode::NotFound);
+    assert_eq!(missing.kind, ProductSurfaceErrorKind::NotFound);
+
+    let foreign_caller = ProductSurfaceCaller::new(
+        caller.tenant_id.clone(),
+        UserId::new("runtime-notification-foreign").expect("foreign user"),
+        caller.agent_id.clone(),
+        caller.project_id.clone(),
+    );
+    let foreign_mutation = invoke_product_command(
+        bundle.as_ref(),
+        foreign_caller,
+        NOTIFICATIONS_MARK_READ_COMMAND,
+        ProductNotificationMutationRequest {
+            notification_id: "runtime-notification-1".to_string(),
+        },
+    )
+    .await
+    .expect_err("a foreign caller cannot mutate the owner's notification");
+    assert_eq!(foreign_mutation.code, ProductSurfaceErrorCode::NotFound);
+
+    let owner_after_foreign_attempt = runtime
+        .notification_inbox
+        .list(ironclaw_notifications::ListNotificationsRequest {
+            recipient: ironclaw_notifications::NotificationRecipient {
+                tenant_id: caller.tenant_id.clone(),
+                user_id: caller.user_id.clone(),
+            },
+            limit: 10,
+            cursor: None,
+            include_archived: true,
+        })
+        .await
+        .expect("owner notification survives foreign mutation attempt");
+    assert_eq!(owner_after_foreign_attempt.notifications.len(), 1);
+    assert!(
+        owner_after_foreign_attempt.notifications[0]
+            .read_at
+            .is_none()
+    );
+
+    tokio::time::timeout(
+        RUNTIME_POLL_TIMEOUT,
+        invoke_product_command(
+            bundle.as_ref(),
+            caller.clone(),
+            NOTIFICATIONS_MARK_READ_COMMAND,
+            ProductNotificationMutationRequest {
+                notification_id: "runtime-notification-1".to_string(),
+            },
+        ),
+    )
+    .await
+    .expect("mark-read command does not time out")
+    .expect("mark durable notification read");
+    tokio::time::timeout(
+        RUNTIME_POLL_TIMEOUT,
+        invoke_product_command(
+            bundle.as_ref(),
+            caller.clone(),
+            NOTIFICATIONS_ARCHIVE_COMMAND,
+            ProductNotificationMutationRequest {
+                notification_id: "runtime-notification-1".to_string(),
+            },
+        ),
+    )
+    .await
+    .expect("archive command does not time out")
+    .expect("archive durable notification");
+
+    let visible_page = tokio::time::timeout(
+        RUNTIME_POLL_TIMEOUT,
+        query_product_surface_page(
+            bundle.as_ref(),
+            caller.clone(),
+            RebornViewQuery {
+                view_id: NOTIFICATIONS_VIEW.id.to_string(),
+                params: serde_json::json!({ "limit": 10 }),
+                cursor: None,
+            },
+        ),
+    )
+    .await
+    .expect("post-archive notification list does not time out")
+    .expect("list notifications after archive");
+    let visible: ProductListNotificationsResponse =
+        serde_json::from_value(visible_page.payload).expect("notification response");
+    assert!(visible.notifications.is_empty());
+    assert_eq!(visible.unread_count, 0);
+
+    drop(bundle);
+    tokio::time::timeout(RUNTIME_SEND_TIMEOUT, runtime.shutdown())
+        .await
+        .expect("runtime shutdown does not time out")
+        .expect("runtime shuts down");
+
+    let reopened = tokio::time::timeout(
+        PRODUCTION_SHAPED_BUILD_TIMEOUT,
+        build_reborn_runtime(runtime_input()),
+    )
+    .await
+    .expect("reopened runtime build does not time out")
+    .expect("reopened runtime builds");
+    let persisted = tokio::time::timeout(
+        RUNTIME_POLL_TIMEOUT,
+        reopened
+            .notification_inbox
+            .list(ironclaw_notifications::ListNotificationsRequest {
+                recipient: ironclaw_notifications::NotificationRecipient {
+                    tenant_id: caller.tenant_id.clone(),
+                    user_id: caller.user_id.clone(),
+                },
+                limit: 10,
+                cursor: None,
+                include_archived: true,
+            }),
+    )
+    .await
+    .expect("reopened notification list does not time out")
+    .expect("read persisted archive state after restart");
+    assert_eq!(persisted.notifications.len(), 1);
+    assert!(persisted.notifications[0].read_at.is_some());
+    assert!(persisted.notifications[0].archived_at.is_some());
+
+    let fire_identity = ironclaw_triggers::TriggerFireIdentity::new(
+        caller.tenant_id.clone(),
+        ironclaw_triggers::TriggerId::new(),
+        Utc::now(),
+    );
+    let route_thread_id = fire_identity.route_thread_id().as_str().to_string();
+    let settlement = ironclaw_triggers::TriggerFailedFireSettlement {
+        fire: ironclaw_triggers::TriggerFire {
+            identity: fire_identity,
+            creator_user_id: caller.user_id.clone(),
+            agent_id: caller.agent_id.clone(),
+            project_id: None,
+            prompt: "scheduled report".to_string(),
+            execution_policy: None,
+        },
+        reason: ironclaw_triggers::TriggerPollerFailureReason::InvalidMaterialization,
+    };
+    let hook =
+        ironclaw_extension_host::channel_triggered_delivery::GenericTriggeredRunDeliveryHook::new(
+            None,
+            Some(Arc::new(
+                ironclaw_assistant::PreSubmitFailureInboxNotifier::new(Arc::clone(
+                    &reopened.notification_inbox,
+                )),
+            )),
+            reopened
+                .triggered_run_delivery_store_for_test()
+                .expect("triggered delivery store"),
+        );
+    ironclaw_extension_host::channel_triggered_delivery::PostSubmitDeliveryHook::on_trigger_failed_before_submit(
+        &hook,
+        settlement,
+    )
+    .await;
+
+    let reopened_bundle = reopened.product_surface(None).expect("product surface");
+    let failure_page = query_product_surface_page(
+        reopened_bundle.as_ref(),
+        caller,
+        RebornViewQuery {
+            view_id: NOTIFICATIONS_VIEW.id.to_string(),
+            params: serde_json::json!({ "limit": 10 }),
+            cursor: None,
+        },
+    )
+    .await
+    .expect("list settled pre-submit failure");
+    let failure = failure_page
+        .payload
+        .get("notifications")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|notifications| notifications.first())
+        .expect("pre-submit failure notification");
+    assert_eq!(failure["action"]["kind"], "none");
+    assert!(
+        failure["thread_id"].is_null(),
+        "a fire that failed before submission has no canonical thread"
+    );
+    assert!(
+        !failure.to_string().contains(&route_thread_id),
+        "the trigger route key must not escape as a canonical thread identity"
+    );
+    drop(reopened_bundle);
+    tokio::time::timeout(RUNTIME_SEND_TIMEOUT, reopened.shutdown())
+        .await
+        .expect("reopened runtime shutdown does not time out")
+        .expect("reopened runtime shuts down");
+}
+
+#[tokio::test]
+async fn runtime_replay_resolves_historical_terminal_approval_notification() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let storage_root = root.path().join("standalone");
+    let gateway: Arc<dyn HostManagedModelGateway> = Arc::new(RecordingGateway {
+        reply: "historical approval replay".to_string(),
+        requests: Arc::new(StdMutex::new(Vec::new())),
+    });
+    let runtime_input = || {
+        RebornRuntimeInput::from_build_input(
+            crate::deployment::local_filesystem_build_input(
+                "runtime-approval-replay-owner",
+                storage_root.clone(),
+            )
+            .with_runtime_policy(standalone_runtime_policy()),
+        )
+        .with_identity(RebornRuntimeIdentity {
+            tenant_id: "runtime-approval-replay-tenant".to_string(),
+            agent_id: "runtime-approval-replay-agent".to_string(),
+            source_binding_id: "runtime-approval-replay-source".to_string(),
+            reply_target_binding_id: "runtime-approval-replay-reply".to_string(),
+        })
+        .with_model_gateway_override(Arc::clone(&gateway))
+    };
+    let seed_runtime = tokio::time::timeout(
+        PRODUCTION_SHAPED_BUILD_TIMEOUT,
+        build_reborn_runtime(runtime_input()),
+    )
+    .await
+    .expect("seed runtime build does not time out")
+    .expect("seed runtime builds");
+    let filesystem = Arc::clone(&seed_runtime.extension_filesystem);
+    tokio::time::timeout(RUNTIME_SEND_TIMEOUT, seed_runtime.shutdown())
+        .await
+        .expect("seed runtime shutdown does not time out")
+        .expect("seed runtime shuts down");
+
+    let tenant_id = TenantId::new("runtime-approval-replay-tenant").expect("tenant");
+    let user_id = UserId::new("runtime-approval-replay-owner").expect("user");
+    let agent_id = AgentId::new("runtime-approval-replay-agent").expect("agent");
+    let thread_id = ThreadId::new("runtime-approval-replay-thread").expect("thread");
+    let run_id = TurnRunId::new();
+    let recipient = ironclaw_notifications::NotificationRecipient {
+        tenant_id: tenant_id.clone(),
+        user_id: user_id.clone(),
+    };
+    let seeded_inbox =
+        crate::notification_store_assembly::build_notification_inbox(Arc::clone(&filesystem));
+    seeded_inbox
+        .publish(ironclaw_notifications::PublishNotificationRequest {
+            id: ironclaw_notifications::NotificationId::new("runtime-approval-replay-notification")
+                .expect("notification id"),
+            recipient: recipient.clone(),
+            kind: ironclaw_notifications::NotificationKind::ApprovalRequired,
+            severity: ironclaw_notifications::NotificationSeverity::Warning,
+            source: ironclaw_notifications::NotificationSource {
+                thread_id: Some(thread_id.clone()),
+                turn_run_id: Some(run_id),
+                lifecycle_ref: Some(
+                    ironclaw_notifications::LifecycleRef::new("gate:runtime-approval-replay")
+                        .expect("approval lifecycle ref"),
+                ),
+                credential_providers: Vec::new(),
+            },
+            action: ironclaw_notifications::NotificationAction::OpenThread {
+                thread_id: thread_id.clone(),
+            },
+            initial_state: ironclaw_notifications::NotificationInitialState::Open,
+            occurred_at: Utc::now(),
+        })
+        .await
+        .expect("seed unresolved approval notification");
+
+    let process_store = ironclaw_processes::ProcessJournalStore::new(
+        crate::wrap_process_journal_scoped(Arc::clone(&filesystem)),
+    );
+    let process_id = ironclaw_host_api::ids::ProcessId::from_uuid(run_id.as_uuid());
+    let process_scope = ResourceScope {
+        tenant_id,
+        user_id: user_id.clone(),
+        agent_id: Some(agent_id),
+        project_id: None,
+        mission_id: None,
+        thread_id: Some(thread_id),
+        invocation_id: InvocationId::new(),
+    };
+    ironclaw_processes::ProcessSubmissionPort::submit_process(
+        &process_store,
+        ironclaw_processes::SubmitProcessRequest {
+            process_id,
+            process_kind: ironclaw_processes::ProcessKind::AgentTurn,
+            scope: process_scope.clone(),
+            exclusive_within_scope: true,
+            operation_id: None,
+            owner_user_id: Some(user_id),
+            concurrency_class: None,
+            parent_process_id: None,
+            root_process_id: None,
+            spawn_tree_descendant_cap: None,
+            dependency: None,
+            checkpoint_ref: None,
+            input: None,
+            created_at: Utc::now(),
+            metadata: serde_json::json!({
+                "agent_turn": {
+                    "product_context": {
+                        "origin": "scheduled_trigger"
+                    }
+                }
+            }),
+        },
+    )
+    .await
+    .expect("seed historical process submission");
+    let claimed = ironclaw_processes::ProcessTransitionPort::claim_next_processes(
+        &process_store,
+        ironclaw_processes::ClaimProcessesRequest {
+            worker_id: ironclaw_processes::ProcessWorkerId::from_trusted(
+                "runtime-approval-replay-worker",
+            ),
+            scope_filter: Some(process_scope),
+            process_id_filter: Some(process_id),
+            process_kind_filter: Some(ironclaw_processes::ProcessKind::AgentTurn),
+            max_processes: 1,
+        },
+    )
+    .await
+    .expect("claim historical process")
+    .pop()
+    .expect("historical process is claimable");
+    ironclaw_processes::ProcessTransitionPort::fail_process(
+        &process_store,
+        ironclaw_processes::FailProcessRequest {
+            process_id,
+            worker_id: claimed.worker_id,
+            lease_token: claimed.lease_token,
+            failure: ironclaw_host_api::turn::SanitizedFailure::from_trusted_static(
+                "historical_runtime_failure",
+            ),
+            recovery: ironclaw_processes::ProcessFailureRecovery::Terminal,
+            checkpoint_ref: None,
+            metadata: None,
+        },
+    )
+    .await
+    .expect("seed historical terminal process commit");
+    let unresolved = seeded_inbox
+        .list(ironclaw_notifications::ListNotificationsRequest {
+            recipient: recipient.clone(),
+            limit: 10,
+            cursor: None,
+            include_archived: true,
+        })
+        .await
+        .expect("list seeded approval notification");
+    assert_eq!(unresolved.notifications.len(), 1);
+    assert!(unresolved.notifications[0].resolved_at.is_none());
+    drop(process_store);
+    drop(seeded_inbox);
+    drop(filesystem);
+
+    let replay_runtime = tokio::time::timeout(
+        PRODUCTION_SHAPED_BUILD_TIMEOUT,
+        build_reborn_runtime(runtime_input()),
+    )
+    .await
+    .expect("replay runtime build does not time out")
+    .expect("replay runtime builds");
+    tokio::time::timeout(RUNTIME_POLL_TIMEOUT, async {
+        loop {
+            let page = replay_runtime
+                .notification_inbox
+                .list(ironclaw_notifications::ListNotificationsRequest {
+                    recipient: recipient.clone(),
+                    limit: 10,
+                    cursor: None,
+                    include_archived: true,
+                })
+                .await
+                .expect("list replayed approval notification");
+            if page
+                .notifications
+                .iter()
+                .find(|notification| {
+                    notification.kind == ironclaw_notifications::NotificationKind::ApprovalRequired
+                        && notification.source.turn_run_id == Some(run_id)
+                })
+                .is_some_and(|notification| notification.resolved_at.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("composition replay resolves the historical approval notification");
+    tokio::time::timeout(RUNTIME_SEND_TIMEOUT, replay_runtime.shutdown())
+        .await
+        .expect("replay runtime shutdown does not time out")
+        .expect("replay runtime shuts down");
+}
+
 async fn stream_product_events(
     api: &dyn ironclaw_product_contracts::surface::ProductSurface,
     caller: ProductSurfaceCaller,
@@ -7146,12 +7742,12 @@ async fn deferred_busy_message_not_auto_submitted_after_run_cancellation() {
     let submitted_a = runtime
         .turn_coordinator
         .submit_turn(SubmitTurnRequest {
+            subagent_activation_provenance: None,
             requested_model: None,
+            output_contract: None,
             scope: scope.clone(),
             actor: actor.clone(),
             accepted_message_ref: AcceptedMessageRef::new("msg:rejected-busy-a").unwrap(),
-            source_binding_ref: SourceBindingRef::new("source:rejected-busy-a").unwrap(),
-            reply_target_binding_ref: ReplyTargetBindingRef::new("reply:rejected-busy-a").unwrap(),
             requested_run_profile: None,
             idempotency_key: IdempotencyKey::new("rejected-busy-a").unwrap(),
             received_at: Utc::now(),

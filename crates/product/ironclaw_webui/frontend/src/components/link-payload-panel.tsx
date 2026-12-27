@@ -1,13 +1,34 @@
-// @ts-nocheck
-import QRCode from "qrcode";
 import React from "react";
 import { Button } from "../design-system/button";
+import { encodeQr } from "../lib/encode-qr";
 
 const COUNTDOWN_INTERVAL_MS = 1000;
 const COPIED_RESET_MS = 1500;
 
+type LinkPayloadLabels = {
+  qrAlt?: string;
+  copy?: string;
+  copied?: string;
+  open?: string;
+  expiresIn?: (time: string) => string;
+  expired?: string;
+  renew?: string;
+};
+
+type LinkPayloadPanelProps = {
+  payload?: string;
+  showQr?: boolean;
+  code?: string;
+  expiresAtMs?: number;
+  idPrefix?: string;
+  labels?: LinkPayloadLabels;
+  onRenew?: (() => void) | null;
+  isRenewing?: boolean;
+  onExpire?: (() => void) | null;
+};
+
 // "m:ss" until expiry, clamped at 0:00.
-export function formatLinkCountdown(remainingMs) {
+export function formatLinkCountdown(remainingMs: number) {
   const totalSeconds = Math.max(0, Math.ceil(remainingMs / 1000));
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
@@ -56,11 +77,14 @@ export function LinkPayloadPanel({
   onRenew = null,
   isRenewing = false,
   onExpire = null,
-}) {
-  const [qrDataUrl, setQrDataUrl] = React.useState("");
+}: LinkPayloadPanelProps) {
+  const [qr, setQr] = React.useState<{ payload: string; dataUrl: string } | null>(null);
+  // A changed payload can render before the effect has run. Never show the
+  // previous code alongside a new link while its image is being generated.
+  const qrDataUrl = showQr && qr?.payload === payload ? qr.dataUrl : "";
   const [now, setNow] = React.useState(() => Date.now());
   const [copied, setCopied] = React.useState(false);
-  const copiedTimerRef = React.useRef(null);
+  const copiedTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   // The deadline the `onExpire` notification has already fired for, so a
   // re-render (or a countdown tick past the deadline) cannot fire it twice
   // while a fresh payload still gets its own notification.
@@ -69,17 +93,17 @@ export function LinkPayloadPanel({
   // Render the payload as a QR data URL; a rotated payload re-renders it.
   React.useEffect(() => {
     if (!payload || !showQr) {
-      setQrDataUrl("");
+      setQr(null);
       return undefined;
     }
     let cancelled = false;
-    Promise.resolve(QRCode.toDataURL(payload))
+    encodeQr(payload)
       .then((dataUrl) => {
-        if (!cancelled) setQrDataUrl(dataUrl);
+        if (!cancelled) setQr({ payload, dataUrl });
       })
       .catch(() => {
         // The code and the open affordance remain usable without the QR.
-        if (!cancelled) setQrDataUrl("");
+        if (!cancelled) setQr(null);
       });
     return () => {
       cancelled = true;
@@ -109,7 +133,12 @@ export function LinkPayloadPanel({
     onExpire();
   }, [expired, expiresAtMs, onExpire]);
 
-  React.useEffect(() => () => clearTimeout(copiedTimerRef.current), []);
+  React.useEffect(
+    () => () => {
+      if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
+    },
+    [],
+  );
 
   const copyCode = async () => {
     const clipboard = typeof navigator === "undefined" ? null : navigator.clipboard;
@@ -117,7 +146,7 @@ export function LinkPayloadPanel({
     try {
       await clipboard.writeText(code);
       setCopied(true);
-      clearTimeout(copiedTimerRef.current);
+      if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = setTimeout(() => setCopied(false), COPIED_RESET_MS);
     } catch (_) {
       // Clipboard can be blocked; the code stays visible for manual copy.

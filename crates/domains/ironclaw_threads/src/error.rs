@@ -1,6 +1,7 @@
-use ironclaw_host_api::ids::ThreadId;
+use ironclaw_host_api::{ids::ThreadId, turn::TurnRunId};
 use thiserror::Error;
 
+use crate::tool_result_records::ToolResultRecordReadError;
 use crate::{MessageStatus, ThreadMessageId};
 
 /// Specific timestamp contract violation on a transcript message.
@@ -63,12 +64,29 @@ pub enum SessionThreadError {
         context: &'static str,
         violation: TimestampViolation,
     },
+    #[error("invalid prepared context: {reason}")]
+    InvalidPreparedContext { reason: String },
+    #[error("invalid subagent result: {reason}")]
+    InvalidSubagentResult { reason: String },
+    #[error("prepared context replay key mismatch for thread {thread_id}")]
+    PreparedContextKeyMismatch { thread_id: ThreadId },
+    #[error("structured finalization record conflicts for run {turn_run_id}")]
+    StructuredFinalizationConflict { turn_run_id: TurnRunId },
+    #[error("structured finalization record is invalid: {reason}")]
+    InvalidStructuredFinalization { reason: String },
+    #[error("structured finalization publish rejected for message {message_id}: {reason}")]
+    StructuredFinalizationPublishMismatch {
+        message_id: ThreadMessageId,
+        reason: &'static str,
+    },
     #[error("failed to create generated thread id: {0}")]
     GeneratedThreadId(String),
     #[error("serialization error: {0}")]
     Serialization(String),
     #[error("deserialization error: {0}")]
     Deserialization(String),
+    #[error("tool result record read selection failed: {0}")]
+    ToolResultRecordRead(#[from] ToolResultRecordReadError),
     #[error("thread backend error: {0}")]
     Backend(String),
 }
@@ -88,9 +106,18 @@ impl SessionThreadError {
             Self::OverlappingSummaryRange { .. } => "overlapping_summary_range",
             Self::InvalidAttachment(_) => "invalid_attachment",
             Self::InvalidMessageTimestamp { .. } => "invalid_message_timestamp",
+            Self::InvalidPreparedContext { .. } => "invalid_prepared_context",
+            Self::InvalidSubagentResult { .. } => "invalid_subagent_result",
+            Self::PreparedContextKeyMismatch { .. } => "prepared_context_key_mismatch",
+            Self::StructuredFinalizationConflict { .. } => "structured_finalization_conflict",
+            Self::InvalidStructuredFinalization { .. } => "invalid_structured_finalization",
+            Self::StructuredFinalizationPublishMismatch { .. } => {
+                "structured_finalization_publish_mismatch"
+            }
             Self::GeneratedThreadId(_) => "generated_thread_id",
             Self::Serialization(_) => "serialization",
             Self::Deserialization(_) => "deserialization",
+            Self::ToolResultRecordRead(_) => "tool_result_record_read",
             Self::Backend(_) => "backend",
         }
     }

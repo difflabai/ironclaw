@@ -1,7 +1,9 @@
-// @ts-nocheck
 import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../../design-system/button";
 import { Icon } from "../../../design-system/icons";
+import { InlineNotice } from "../../../design-system/inline-notice";
+import { Input } from "../../../design-system/input";
+import { SkeletonList } from "../../../design-system/skeleton";
 import React from "react";
 import { useT } from "../../../lib/i18n";
 import {
@@ -24,27 +26,57 @@ import type { FocusTarget } from "../lib/focus-target";
 import { DeviceLinkPanel } from "../../../components/device-link-panel";
 import { PairingWebCodePanel } from "../../../components/pairing-web-code-panel";
 
-/**
- * @param {{
- *   extension: any;
- *   onClose: () => void;
- *   onSaved?: (result?: unknown) => void;
- *   returnFocusTo?: FocusTarget | null;
- * }} props
- */
-export function ConfigureModal({ extension, onClose, onSaved, returnFocusTo }) {
+type ExtensionPackageRef = string | { id?: string };
+type ConfigureModalProps = {
+  extension: {
+    displayName?: string;
+    packageRef?: ExtensionPackageRef;
+    surfaces?: unknown[];
+    channel?: unknown;
+    installation_state?: string;
+  };
+  onClose: () => void;
+  onSaved?: (result?: unknown) => void;
+  returnFocusTo?: FocusTarget | null;
+  initialConnection?: "workspace_bot" | "personal_account" | null;
+};
+
+export function ConfigureModal({
+  extension,
+  onClose,
+  onSaved,
+  returnFocusTo,
+  // Preselects one of the two setup paths, so a `?setup=` deep link lands on
+  // the ceremony it named instead of the choice screen. `null` keeps the
+  // choice screen, which is what the Configure button has always shown.
+  initialConnection = null,
+}: ConfigureModalProps) {
   const t = useT();
-  const extensionName = extension?.displayName || extension?.packageRef?.id || t("extensions.defaultName");
+  const extensionName =
+    extension?.displayName ||
+    (typeof extension?.packageRef === "string"
+      ? extension.packageRef
+      : extension?.packageRef?.id) ||
+    t("extensions.defaultName");
   const {
+    phase,
+    blockers = [],
     secrets = [],
+    fields = [],
     onboarding,
     hostedMcpAuthSelectionRequired,
     isLoading,
     error,
   } =
     useExtensionSetup(extension?.packageRef);
-  const [values, setValues] = React.useState({});
-  const [hostedMcpAuthSelection, setHostedMcpAuthSelection] = React.useState(null);
+  const [values, setValues] = React.useState<Record<string, string>>({});
+  const [hostedMcpAuthSelection, setHostedMcpAuthSelection] = React.useState<
+    "bearer" | "oauth" | "no_auth" | null
+  >(null);
+  const [connectionChoice, setConnectionChoice] = React.useState<
+    "workspace_bot" | "personal_account" | null
+  >(null);
+  const [activeConnection, setActiveConnection] = React.useState(initialConnection);
   const queryClient = useQueryClient();
   const packageId =
     typeof extension?.packageRef === "string"
@@ -99,7 +131,7 @@ export function ConfigureModal({ extension, onClose, onSaved, returnFocusTo }) {
   );
 
   const handleSubmit = React.useCallback(() => {
-    const secretPayload = {};
+    const secretPayload: Record<string, string> = {};
     for (const [key, val] of Object.entries(values)) {
       const trimmed = (val || "").trim();
       if (trimmed) secretPayload[key] = trimmed;
@@ -144,12 +176,111 @@ export function ConfigureModal({ extension, onClose, onSaved, returnFocusTo }) {
   // A device-link credential is linked, never pasted: route the connect
   // affordance to the multi-step panel instead of a token form.
   const deviceLinkSecret = deviceLinkSetupSecret(secrets);
+  // Some extensions expose two independent caller-owned ceremonies: pairing
+  // an inbound workspace bot and linking a personal account for user-authority
+  // tools. The manifest remains the source of truth for both paths.
+  const offersBotAndPersonalSetup =
+    Boolean(deviceLinkSecret) && isWebCodeChannel;
+  const handleConnectionChoice = React.useCallback(() => {
+    if (connectionChoice) {
+      setActiveConnection(connectionChoice);
+    }
+  }, [connectionChoice]);
 
   const canSave = manualSecrets.length > 0;
   const isActive = extensionIsActive(extension);
   const oauthBusy = oauthMutation.isPending || oauthMutation.isAuthorizing;
   const setupUrl = httpsUrl(onboarding?.setup_url);
-  if (deviceLinkSecret && !hostedMcpAuthSelectionRequired) {
+  const hasOnboardingActions = Boolean(
+    onboarding?.credential_instructions ||
+      setupUrl ||
+      onboarding?.credential_next_step,
+  );
+  const hasConfiguration =
+    blockers.length > 0 ||
+    secrets.length > 0 ||
+    fields.length > 0 ||
+    hasOnboardingActions;
+  // `ref_id` is internal correlation/diagnostic data. Configure needs only the
+  // typed blocker kind to select localized user copy, so do not pass refs into
+  // the rendered component tree.
+  const readinessBlockers = blockers.map((blocker) => ({ kind: blocker?.kind }));
+  if (
+    offersBotAndPersonalSetup &&
+    !activeConnection &&
+    !hostedMcpAuthSelectionRequired
+  ) {
+    const canContinue = Boolean(connectionChoice);
+    return (
+      <ModalShell
+        onClose={onClose}
+        returnFocusTo={returnFocusTo}
+        title={t("extensions.connectionChoice.title", { name: extensionName })}
+      >
+        <SetupReadiness phase={phase} blockers={readinessBlockers} />
+        <AdminSetupFieldsNotice required={fields.length > 0} />
+        <fieldset className="space-y-3">
+          <legend className="sr-only">
+            {t("extensions.connectionChoice.title", { name: extensionName })}
+          </legend>
+          <label className="flex cursor-pointer gap-3 rounded-md border border-white/12 bg-white/[0.04] p-4">
+            <input
+              type="radio"
+              name="extension-connection-choice"
+              value="workspace_bot"
+              checked={connectionChoice === "workspace_bot"}
+              onChange={() => setConnectionChoice("workspace_bot")}
+              className="mt-1 h-4 w-4 accent-signal"
+            />
+            <span>
+              <span className="block text-sm font-medium text-iron-100">
+                {t("extensions.connectionChoice.workspaceBot")}
+              </span>
+              <span className="mt-1 block text-xs leading-5 text-iron-300">
+                {t("extensions.connectionChoice.workspaceBotDisclosure")}
+              </span>
+            </span>
+          </label>
+          <label className="flex cursor-pointer gap-3 rounded-md border border-white/12 bg-white/[0.04] p-4">
+            <input
+              type="radio"
+              name="extension-connection-choice"
+              value="personal_account"
+              checked={connectionChoice === "personal_account"}
+              onChange={() => setConnectionChoice("personal_account")}
+              className="mt-1 h-4 w-4 accent-signal"
+            />
+            <span>
+              <span className="block text-sm font-medium text-iron-100">
+                {t("extensions.connectionChoice.personalAccount")}
+              </span>
+              <span className="mt-1 block text-xs leading-5 text-iron-300">
+                {t("deviceLink.personalDisclosure", { name: extensionName })}
+              </span>
+            </span>
+          </label>
+        </fieldset>
+        <div className="mt-6 flex justify-end gap-3">
+          <Button variant="ghost" onClick={onClose}>
+            {t("common.cancel")}
+          </Button>
+          <Button
+            variant="primary"
+            onClick={handleConnectionChoice}
+            disabled={!canContinue}
+          >
+            {t("common.continue")}
+          </Button>
+        </div>
+      </ModalShell>
+    );
+  }
+
+  if (
+    deviceLinkSecret &&
+    (!offersBotAndPersonalSetup || activeConnection === "personal_account") &&
+    !hostedMcpAuthSelectionRequired
+  ) {
     // Self-contained: the panel starts (or resumes) the flow, polls it, and
     // stops on a terminal step. The modal only hosts it.
     return (
@@ -158,6 +289,8 @@ export function ConfigureModal({ extension, onClose, onSaved, returnFocusTo }) {
         returnFocusTo={returnFocusTo}
         title={t("extensions.configureName").replace("{name}", extensionName)}
       >
+        <SetupReadiness phase={phase} blockers={readinessBlockers} />
+        <AdminSetupFieldsNotice required={fields.length > 0} />
         <DeviceLinkPanel
           provider={deviceLinkSecret.provider}
           extensionName={packageId}
@@ -168,7 +301,11 @@ export function ConfigureModal({ extension, onClose, onSaved, returnFocusTo }) {
     );
   }
 
-  if (isWebCodeChannel && !hostedMcpAuthSelectionRequired) {
+  if (
+    isWebCodeChannel &&
+    (!offersBotAndPersonalSetup || activeConnection === "workspace_bot") &&
+    !hostedMcpAuthSelectionRequired
+  ) {
     // The panel is self-contained (mints/rotates codes, polls status,
     // broadcasts channel-connected on pairing), so the modal only hosts it.
     return (
@@ -177,6 +314,8 @@ export function ConfigureModal({ extension, onClose, onSaved, returnFocusTo }) {
         returnFocusTo={returnFocusTo}
         title={t("extensions.configureName").replace("{name}", extensionName)}
       >
+        <SetupReadiness phase={phase} blockers={readinessBlockers} />
+        <AdminSetupFieldsNotice required={fields.length > 0} />
         <PairingWebCodePanel
           extensionId={packageId}
           displayName={extensionName}
@@ -194,15 +333,11 @@ export function ConfigureModal({ extension, onClose, onSaved, returnFocusTo }) {
         returnFocusTo={returnFocusTo}
         title={t("extensions.configureName").replace("{name}", extensionName)}
       >
-        <div className="space-y-3">
-          {[1, 2].map(
-            (i) =>
-              (<div
-                key={i}
-                className="v2-skeleton h-10 w-full rounded-md"
-              />)
-          )}
-        </div>
+        <SkeletonList
+          count={2}
+          className="space-y-3"
+          itemClassName="h-10 w-full rounded-md"
+        />
       </ModalShell>
     );
   }
@@ -214,21 +349,23 @@ export function ConfigureModal({ extension, onClose, onSaved, returnFocusTo }) {
         returnFocusTo={returnFocusTo}
         title={t("extensions.configureName").replace("{name}", extensionName)}
       >
-        <p className="text-sm text-red-200">
+        <InlineNotice tone="danger" role="alert">
           {t("extensions.loadFailed")} {error.message}
-        </p>
+        </InlineNotice>
       </ModalShell>
     );
   }
 
   if (hostedMcpAuthSelectionRequired) {
-    const authChoices = ["bearer", "oauth", "no_auth"];
+    const authChoices = ["bearer", "oauth", "no_auth"] as const;
     return (
       <ModalShell
         onClose={onClose}
         returnFocusTo={returnFocusTo}
         title={t("extensions.configureName").replace("{name}", extensionName)}
       >
+        <SetupReadiness phase={phase} blockers={readinessBlockers} />
+        <AdminSetupFieldsNotice required={fields.length > 0} />
         <fieldset className="space-y-2" aria-label={t("extensions.customMcpAuthHint")}>
           {authChoices.map((kind) => (
             <label
@@ -249,9 +386,9 @@ export function ConfigureModal({ extension, onClose, onSaved, returnFocusTo }) {
           ))}
         </fieldset>
         {hostedMcpAuthMutation.error && (
-          <div className="mt-4 rounded-md border border-red-400/20 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+          <InlineNotice className="mt-4" tone="danger" role="alert">
             {hostedMcpAuthMutation.error.message}
-          </div>
+          </InlineNotice>
         )}
         <div className="mt-6 flex items-center justify-end gap-3">
           <Button variant="ghost" onClick={onClose}>{t("common.cancel")}</Button>
@@ -268,16 +405,17 @@ export function ConfigureModal({ extension, onClose, onSaved, returnFocusTo }) {
     );
   }
 
-  if (secrets.length === 0) {
+  if (!hasConfiguration) {
     return (
       <ModalShell
         onClose={onClose}
         returnFocusTo={returnFocusTo}
         title={t("extensions.configureName").replace("{name}", extensionName)}
       >
-        <p className="text-sm text-iron-300">
+        <SetupReadiness phase={phase} blockers={readinessBlockers} />
+        <InlineNotice tone="info" role="status">
           {t("extensions.noConfigRequired")}
-        </p>
+        </InlineNotice>
       </ModalShell>
     );
   }
@@ -288,6 +426,8 @@ export function ConfigureModal({ extension, onClose, onSaved, returnFocusTo }) {
       returnFocusTo={returnFocusTo}
       title={t("extensions.configureName").replace("{name}", extensionName)}
     >
+      <SetupReadiness phase={phase} blockers={readinessBlockers} />
+      <AdminSetupFieldsNotice required={fields.length > 0} />
       {onboarding?.credential_instructions &&
       (
         <p className="mb-4 text-sm leading-6 text-iron-300">
@@ -352,9 +492,10 @@ export function ConfigureModal({ extension, onClose, onSaved, returnFocusTo }) {
                   )
                 : (
               <>
-              <input
+              <Input
                 id={`extension-secret-${secret.name}`}
                 type="password"
+                size="sm"
                 placeholder={secret.provided
                   ? t("extensions.keepSecretPlaceholder")
                   : ""}
@@ -367,7 +508,6 @@ export function ConfigureModal({ extension, onClose, onSaved, returnFocusTo }) {
                   }));
                 }}
                 onKeyDown={(e) => e.key === "Enter" && handleSubmit()}
-                className="h-10 w-full rounded-md border border-white/12 bg-white/[0.04] px-3 text-sm text-iron-100 outline-none placeholder:text-iron-700 focus:border-signal/45"
               />
               {secret.auto_generate &&
               !secret.provided &&
@@ -391,46 +531,36 @@ export function ConfigureModal({ extension, onClose, onSaved, returnFocusTo }) {
       )}
       {isActive &&
       (
-        <div
-          className="mt-4 rounded-md border border-mint/20 bg-mint/10 px-3 py-2 text-xs text-mint"
-        >
+        <InlineNotice className="mt-4" tone="success" role="status">
           {t("extensions.activeConfigured")}
-        </div>
+        </InlineNotice>
       )}
       {submitMutation.error &&
       (
-        <div
-          className="mt-4 rounded-md border border-red-400/20 bg-red-500/10 px-3 py-2 text-xs text-red-200"
-        >
+        <InlineNotice className="mt-4" tone="danger" role="alert">
           {submitMutation.error.message}
-        </div>
+        </InlineNotice>
       )}
       {oauthMutation.error &&
       (
-        <div
-          className="mt-4 rounded-md border border-red-400/20 bg-red-500/10 px-3 py-2 text-xs text-red-200"
-        >
+        <InlineNotice className="mt-4" tone="danger" role="alert">
           {oauthMutation.error.message}
-        </div>
+        </InlineNotice>
       )}
       {!oauthMutation.error &&
       oauthMutation.authError &&
       (
-        <div
-          className="mt-4 rounded-md border border-red-400/20 bg-red-500/10 px-3 py-2 text-xs text-red-200"
-        >
+        <InlineNotice className="mt-4" tone="danger" role="alert">
           {oauthMutation.authError}
-        </div>
+        </InlineNotice>
       )}
       {!oauthMutation.error &&
       !oauthMutation.authError &&
       popupBlockedError &&
       (
-        <div
-          className="mt-4 rounded-md border border-red-400/20 bg-red-500/10 px-3 py-2 text-xs text-red-200"
-        >
+        <InlineNotice className="mt-4" tone="danger" role="alert">
           {popupBlockedError}
-        </div>
+        </InlineNotice>
       )}
 
       <div className="mt-6 flex items-center justify-end gap-3">
@@ -448,6 +578,73 @@ export function ConfigureModal({ extension, onClose, onSaved, returnFocusTo }) {
       </div>
     </ModalShell>
   );
+}
+
+function SetupReadiness({ phase, blockers = [] }) {
+  const t = useT();
+  if (!phase && blockers.length === 0) return null;
+  return (
+    <div className="mb-4 space-y-2">
+      {phase && (
+        <InlineNotice
+          tone={phase === "active" ? "success" : "info"}
+          role="status"
+        >
+          {t("extensions.setupPhaseLabel")} {t(setupPhaseKey(phase))}
+        </InlineNotice>
+      )}
+      {blockers.length > 0 && (
+        <InlineNotice tone="warning" role="status">
+          <>
+            <p className="font-medium">{t("extensions.configurationRequired")}</p>
+            <ul className="mt-1 list-disc space-y-1 pl-4">
+              {blockers.map((blocker, index) => (
+                <li key={`${blocker?.kind || "unknown"}-${index}`}>
+                  {t(setupBlockerKey(blocker?.kind))}
+                </li>
+              ))}
+            </ul>
+          </>
+        </InlineNotice>
+      )}
+    </div>
+  );
+}
+
+function AdminSetupFieldsNotice({ required }) {
+  const t = useT();
+  if (!required) return null;
+  return (
+    <InlineNotice className="mb-4" tone="info" role="status">
+      {t("extensions.setupFieldsAdminRequired")}
+    </InlineNotice>
+  );
+}
+
+function setupPhaseKey(phase) {
+  switch (phase) {
+    case "uninstalled":
+    case "setup_needed":
+    case "active":
+      return `extensions.setupPhase.${phase}`;
+    default:
+      return "extensions.setupPhase.unknown";
+  }
+}
+
+function setupBlockerKey(kind) {
+  switch (kind) {
+    case "setup":
+    case "auth":
+    case "pairing":
+    case "approval":
+    case "policy":
+    case "credential":
+    case "runtime":
+      return `extensions.setupBlocker.${kind}`;
+    default:
+      return "extensions.setupBlocker.unknown";
+  }
 }
 
 function httpsUrl(value) {
@@ -470,7 +667,7 @@ const FOCUSABLE_SELECTOR = [
   "[tabindex]:not([tabindex^='-'])",
 ].join(",");
 
-function isVisible(element) {
+function isVisible(element: HTMLElement) {
   if (typeof element.checkVisibility === "function") {
     return element.checkVisibility({
       checkOpacity: true,
@@ -487,9 +684,9 @@ function isVisible(element) {
   );
 }
 
-function focusableElements(container) {
+function focusableElements(container: HTMLElement | null) {
   if (!container) return [];
-  return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
     (element) =>
       element.tabIndex >= 0 &&
       !element.hidden &&
@@ -509,7 +706,7 @@ function focusableElements(container) {
 function ModalShell({ onClose, returnFocusTo, title, children }) {
   const t = useT();
   const titleId = React.useId();
-  const dialogRef = React.useRef(null);
+  const dialogRef = React.useRef<HTMLDivElement | null>(null);
   React.useEffect(() => {
     const returnTarget = returnFocusTo || document.activeElement;
     const dialog = dialogRef.current;

@@ -45,8 +45,9 @@ use ironclaw_trust::{
     AdminConfig, AdminEntry, HostTrustAssignment, HostTrustPolicy, TrustDecision,
 };
 use ironclaw_wasm::{
-    PreparedWitTool, RecordingWasmHostHttp, WasmHostError, WasmHttpResponse, WitToolExecution,
-    WitToolHost, WitToolRequest, WitToolRuntime, WitToolRuntimeConfig,
+    PreparedWitTool, RecordingWasmHostHttp, WasmHostError, WasmHttpResponse, WitErrorKind,
+    WitGuestFailure, WitToolExecution, WitToolHost, WitToolOutcome, WitToolRequest, WitToolRuntime,
+    WitToolRuntimeConfig,
 };
 use serde_json::json;
 
@@ -260,7 +261,7 @@ async fn host_runtime_services_compact_github_search_preserves_pagination_and_eg
             .find(|(name, _)| name == "authorization"),
         Some(&(
             "authorization".to_string(),
-            "Bearer ghp_fake_fixture_token".to_string(),
+            "token ghp_fake_fixture_token".to_string(),
         ))
     );
 }
@@ -360,6 +361,230 @@ async fn host_runtime_services_compact_github_pull_list_preserves_page_shape() {
 }
 
 #[tokio::test]
+async fn host_runtime_services_compact_github_repo_list_preserves_page_shape() {
+    let capability_id = CapabilityId::new("github.list_repos").unwrap();
+    let scope = sample_scope(InvocationId::new());
+    let large_detail = "x".repeat(16 * 1024);
+    let provider_items = (0..30)
+        .map(|index| {
+            json!({
+                "id": 30_000 + index,
+                "node_id": format!("R_{index}"),
+                "name": format!("repo-{index}"),
+                "full_name": format!("nearai/repo-{index}"),
+                "private": false,
+                "fork": false,
+                "archived": false,
+                "visibility": "public",
+                "html_url": format!("https://github.com/nearai/repo-{index}"),
+                "description": format!("Repository {index}"),
+                "language": "Rust",
+                "default_branch": "main",
+                "stargazers_count": 100 + index,
+                "open_issues_count": index,
+                "updated_at": "2026-08-30T00:00:00Z",
+                "pushed_at": "2026-08-29T00:00:00Z",
+                "owner": {
+                    "login": "nearai",
+                    "avatar_url": "https://example.test/avatar",
+                    "organizations_url": large_detail
+                },
+                "license": {
+                    "spdx_id": "MIT",
+                    "url": large_detail
+                },
+                "permissions": {
+                    "admin": false,
+                    "maintain": false,
+                    "push": true,
+                    "pull": true
+                },
+                "archive_url": large_detail,
+                "issues_url": large_detail,
+                "pulls_url": large_detail,
+                "_links": {"self": {"href": large_detail}}
+            })
+        })
+        .collect::<Vec<_>>();
+    let provider_body = serde_json::to_string(&provider_items).expect("provider fixture JSON");
+    assert!(provider_body.len() > 2 * 1024 * 1024);
+    let network = RecordingNetworkHttpEgress::with_body(provider_body.into_bytes());
+    let secret_store = Arc::new(SecretStore::ephemeral());
+    let account_access_secret = SecretHandle::new("github_manual_access").unwrap();
+    let services = github_wasm_services_for_test!(
+        network.clone(),
+        Arc::clone(&secret_store),
+        account_access_secret.clone(),
+    );
+    secret_store
+        .put(
+            scope.clone(),
+            account_access_secret,
+            SecretMaterial::from("ghp_fake_fixture_token"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let outcome = services
+        .host_runtime_for_local_testing()
+        .invoke_capability(wasm_runtime_request_for_scope(
+            capability_id.clone(),
+            scope,
+            json!({
+                "type": "all",
+                "page": 2,
+                "limit": 30
+            }),
+        ))
+        .await
+        .unwrap();
+
+    match outcome {
+        RuntimeCapabilityOutcome::Completed(completed) => {
+            assert_eq!(completed.capability_id, capability_id);
+            let items = completed.output.as_array().expect("list remains an array");
+            assert_eq!(items.len(), 30);
+            assert_eq!(items[0]["full_name"], "nearai/repo-0");
+            assert_eq!(items[0]["owner"], json!({"login": "nearai"}));
+            assert_eq!(items[0]["license"], json!({"spdx_id": "MIT"}));
+            assert_eq!(
+                items[0]["permissions"],
+                json!({"admin": false, "push": true, "pull": true})
+            );
+            assert!(items[0].get("archive_url").is_none());
+            assert!(items[0]["owner"].get("avatar_url").is_none());
+            assert!(
+                completed.output.to_string().len() < 30 * 1024,
+                "host-visible repository list output should remain compact"
+            );
+        }
+        other => panic!("expected completed outcome, got {other:?}"),
+    }
+    let requests = network.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].url,
+        "https://api.github.com/user/repos?per_page=30&type=all&page=2"
+    );
+}
+
+#[tokio::test]
+async fn host_runtime_services_compact_github_repository_search_preserves_envelope() {
+    let capability_id = CapabilityId::new("github.search_repositories").unwrap();
+    let scope = sample_scope(InvocationId::new());
+    let large_detail = "x".repeat(16 * 1024);
+    let provider_items = (0..2)
+        .map(|index| {
+            json!({
+                "id": 40_000 + index,
+                "node_id": format!("R_search_{index}"),
+                "name": format!("search-repo-{index}"),
+                "full_name": format!("nearai/search-repo-{index}"),
+                "private": false,
+                "fork": false,
+                "archived": false,
+                "visibility": "public",
+                "html_url": format!("https://github.com/nearai/search-repo-{index}"),
+                "description": format!("Search repository {index}"),
+                "language": "Rust",
+                "default_branch": "main",
+                "stargazers_count": 500 + index,
+                "open_issues_count": index,
+                "updated_at": "2026-08-30T00:00:00Z",
+                "pushed_at": "2026-08-29T00:00:00Z",
+                "owner": {
+                    "login": "nearai",
+                    "avatar_url": "https://example.test/avatar",
+                    "organizations_url": large_detail
+                },
+                "license": {
+                    "spdx_id": "MIT",
+                    "url": large_detail
+                },
+                "permissions": {
+                    "admin": false,
+                    "maintain": false,
+                    "push": true,
+                    "pull": true
+                },
+                "archive_url": large_detail,
+                "issues_url": large_detail,
+                "pulls_url": large_detail,
+                "_links": {"self": {"href": large_detail}}
+            })
+        })
+        .collect::<Vec<_>>();
+    let provider_body = json!({
+        "total_count": 200,
+        "incomplete_results": false,
+        "items": provider_items
+    })
+    .to_string();
+    let network = RecordingNetworkHttpEgress::with_body(provider_body.into_bytes());
+    let secret_store = Arc::new(SecretStore::ephemeral());
+    let account_access_secret = SecretHandle::new("github_manual_access").unwrap();
+    let services = github_wasm_services_for_test!(
+        network.clone(),
+        Arc::clone(&secret_store),
+        account_access_secret.clone(),
+    );
+    secret_store
+        .put(
+            scope.clone(),
+            account_access_secret,
+            SecretMaterial::from("ghp_fake_fixture_token"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let outcome = services
+        .host_runtime_for_local_testing()
+        .invoke_capability(wasm_runtime_request_for_scope(
+            capability_id.clone(),
+            scope,
+            json!({
+                "query": "language:rust",
+                "page": 3,
+                "limit": 2,
+                "sort": "stars",
+                "order": "desc"
+            }),
+        ))
+        .await
+        .unwrap();
+
+    match outcome {
+        RuntimeCapabilityOutcome::Completed(completed) => {
+            assert_eq!(completed.capability_id, capability_id);
+            assert_eq!(completed.output["total_count"], 200);
+            assert_eq!(completed.output["incomplete_results"], false);
+            let items = completed.output["items"]
+                .as_array()
+                .expect("search envelope keeps its items array");
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0]["full_name"], "nearai/search-repo-0");
+            assert_eq!(items[0]["owner"], json!({"login": "nearai"}));
+            assert_eq!(items[0]["license"], json!({"spdx_id": "MIT"}));
+            assert_eq!(
+                items[0]["permissions"],
+                json!({"admin": false, "push": true, "pull": true})
+            );
+            assert!(items[0].get("archive_url").is_none());
+            assert!(items[0]["owner"].get("avatar_url").is_none());
+        }
+        other => panic!("expected completed outcome, got {other:?}"),
+    }
+    let requests = network.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].url,
+        "https://api.github.com/search/repositories?q=language%3Arust&per_page=2&page=3&sort=stars&order=desc"
+    );
+}
+
+#[tokio::test]
 async fn host_runtime_services_restages_github_product_auth_for_multi_request_wasm_capability() {
     let capability_id = CapabilityId::new("github.create_branch").unwrap();
     let scope = sample_scope(InvocationId::new());
@@ -444,7 +669,7 @@ async fn host_runtime_services_restages_github_product_auth_for_multi_request_wa
     );
     for request in &requests {
         assert_eq!(request.policy, policy);
-        assert_google_bearer_header(request, "ghp_fake_fixture_token");
+        assert_github_token_header(request, "ghp_fake_fixture_token");
     }
     let create_body: serde_json::Value =
         serde_json::from_slice(&requests[1].body).expect("create branch JSON body");
@@ -620,6 +845,74 @@ async fn host_runtime_services_extracts_google_drive_download_binary_into_text()
     let requests = network.requests();
     assert_eq!(requests.len(), 2);
     assert!(requests[1].url.contains("alt=media"));
+}
+
+#[tokio::test]
+async fn host_runtime_services_strip_google_drive_download_bytes_when_extraction_fails() {
+    let capability_id = CapabilityId::new("google-drive.download_file").unwrap();
+    let scope = sample_scope(InvocationId::new());
+    let policy = google_drive_policy();
+    let network = SequencedGoogleDriveDownloadEgress::new(
+        br#"{"id":"file-1","name":"opaque.png","mimeType":"image/png"}"#.to_vec(),
+        vec![0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02],
+    );
+    let secret_store = Arc::new(SecretStore::ephemeral());
+    let account_access_secret = SecretHandle::new("google_drive_failed_extract_access").unwrap();
+    let required_scopes = vec!["https://www.googleapis.com/auth/drive.readonly".to_string()];
+    let services = google_wasm_services_for_test!(
+        "google-drive",
+        policy,
+        network,
+        Arc::clone(&secret_store),
+        account_access_secret.clone(),
+        required_scopes,
+    );
+    secret_store
+        .put(
+            scope.clone(),
+            account_access_secret,
+            SecretMaterial::from("ya29.fake_fixture_token"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let outcome = services
+        .host_runtime_for_local_testing()
+        .invoke_capability(wasm_runtime_request_for_scope(
+            capability_id,
+            scope,
+            json!({"file_id": "file-1"}),
+        ))
+        .await
+        .unwrap();
+
+    match outcome {
+        RuntimeCapabilityOutcome::Completed(completed) => {
+            assert!(
+                completed.output.get("content_base64").is_none(),
+                "failed extraction must not leak the guest-to-host base64 handoff: {:?}",
+                completed.output
+            );
+            let content = completed.output["content"].as_str().unwrap_or_default();
+            let encoded_handoff = "iVBORwABAg==";
+            assert!(
+                !content.contains(encoded_handoff),
+                "failed extraction must not copy the exact encoded handoff into content: {content}"
+            );
+            let serialized_output = serde_json::to_string(&completed.output)
+                .expect("completed output must serialize for the model");
+            assert!(
+                !serialized_output.contains(encoded_handoff),
+                "failed extraction must not expose the exact encoded handoff in serialized output: {serialized_output}"
+            );
+            assert!(
+                content.starts_with('[') && content.ends_with(']'),
+                "the model needs a clear unsupported/failure marker, got: {content}"
+            );
+        }
+        other => panic!("expected completed outcome with a semantic marker, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -819,11 +1112,175 @@ async fn host_runtime_services_routes_google_docs_wasm_get_document_with_scoped_
     assert_eq!(requests[0].method, NetworkMethod::Get);
     assert_eq!(
         requests[0].url,
-        "https://docs.googleapis.com/v1/documents/doc-1"
+        "https://docs.googleapis.com/v1/documents/doc-1?includeTabsContent=true"
     );
     assert_eq!(requests[0].body, Vec::<u8>::new());
     assert_eq!(requests[0].policy, policy);
     assert_google_bearer_header(&requests[0], "ya29.fake_fixture_token");
+}
+
+#[tokio::test]
+async fn host_runtime_services_routes_google_docs_semantic_inspection_through_bundled_wasm() {
+    let capability_id = CapabilityId::new("google-docs.inspect_document").unwrap();
+    let scope = sample_scope(InvocationId::new());
+    let policy = google_policy("docs.googleapis.com");
+    let network = RecordingNetworkHttpEgress::with_body(
+        br#"{
+            "documentId":"doc-1",
+            "title":"Plan",
+            "revisionId":"r7",
+            "body":{"content":[
+                {"startIndex":1,"endIndex":6,"paragraph":{"elements":[{"textRun":{"content":"Plan\n"}}]}},
+                {"startIndex":6,"endIndex":15,"table":{"tableRows":[{"tableCells":[
+                    {"startIndex":7,"endIndex":11,"content":[{"startIndex":8,"paragraph":{"elements":[{"textRun":{"content":"Owner\n"}}]}}]},
+                    {"startIndex":11,"endIndex":14,"content":[{"startIndex":12,"paragraph":{"elements":[{"textRun":{"content":"Ada\n"}}]}}]}
+                ]}]}}
+            ]}
+        }"#
+        .to_vec(),
+    );
+    let secret_store = Arc::new(SecretStore::ephemeral());
+    let account_access_secret = SecretHandle::new("google_docs_inspect_access").unwrap();
+    let required_scopes = vec!["https://www.googleapis.com/auth/documents.readonly".to_string()];
+    let services = google_wasm_services_for_test!(
+        "google-docs",
+        policy.clone(),
+        network.clone(),
+        Arc::clone(&secret_store),
+        account_access_secret.clone(),
+        required_scopes,
+    );
+    secret_store
+        .put(
+            scope.clone(),
+            account_access_secret,
+            SecretMaterial::from("ya29.semantic_fixture_token"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let outcome = services
+        .host_runtime_for_local_testing()
+        .invoke_capability(wasm_runtime_request_for_scope(
+            capability_id.clone(),
+            scope,
+            json!({"document_id": "doc-1"}),
+        ))
+        .await
+        .unwrap();
+
+    match outcome {
+        RuntimeCapabilityOutcome::Completed(completed) => {
+            assert_eq!(completed.capability_id, capability_id);
+            assert_eq!(completed.output["elements"][0]["kind"], json!("paragraph"));
+            assert_eq!(completed.output["elements"][1]["kind"], json!("table"));
+            assert_eq!(
+                completed.output["elements"][1]["rows"][0][1]["text"],
+                json!("Ada\n")
+            );
+        }
+        other => panic!("expected completed outcome, got {other:?}"),
+    }
+    let requests = network.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, NetworkMethod::Get);
+    assert_eq!(
+        requests[0].url,
+        "https://docs.googleapis.com/v1/documents/doc-1?includeTabsContent=true"
+    );
+    assert_eq!(requests[0].policy, policy);
+    assert_google_bearer_header(&requests[0], "ya29.semantic_fixture_token");
+}
+
+#[tokio::test]
+async fn google_docs_semantic_writes_reject_missing_revision_before_batch_update() {
+    let cases = [
+        (
+            "google-docs.apply_text_edits",
+            json!({
+                "document_id": "doc-1",
+                "edits": [{"find": "old", "replace": "new"}],
+            }),
+            "apply_text_edits",
+        ),
+        (
+            "google-docs.create_table_with_data",
+            json!({
+                "document_id": "doc-1",
+                "index": 1,
+                "table_data": [["Owner", "Status"], ["Ada", "Ready"]],
+            }),
+            "create_table_with_data",
+        ),
+    ];
+
+    for (capability_name, arguments, operation) in cases {
+        let capability_id = CapabilityId::new(capability_name).unwrap();
+        let scope = sample_scope(InvocationId::new());
+        let policy = google_policy("docs.googleapis.com");
+        let network = RecordingNetworkHttpEgress::with_body(
+            br#"{
+                "documentId":"doc-1",
+                "body":{"content":[{
+                    "startIndex":1,
+                    "endIndex":5,
+                    "paragraph":{"elements":[{"textRun":{"content":"old\n"}}]}
+                }]}
+            }"#
+            .to_vec(),
+        );
+        let secret_store = Arc::new(SecretStore::ephemeral());
+        let account_access_secret = SecretHandle::new(format!("{operation}_access")).unwrap();
+        let required_scopes = vec!["https://www.googleapis.com/auth/documents".to_string()];
+        let services = google_wasm_services_for_test!(
+            "google-docs",
+            policy.clone(),
+            network.clone(),
+            Arc::clone(&secret_store),
+            account_access_secret.clone(),
+            required_scopes,
+        );
+        secret_store
+            .put(
+                scope.clone(),
+                account_access_secret,
+                SecretMaterial::from("ya29.missing_revision_fixture_token"),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let outcome = services
+            .host_runtime_for_local_testing()
+            .invoke_capability(wasm_runtime_request_for_scope(
+                capability_id,
+                scope,
+                arguments,
+            ))
+            .await
+            .unwrap();
+
+        let failure = match outcome {
+            RuntimeCapabilityOutcome::Failed(failure) => failure,
+            other => panic!("{operation}: expected failed outcome, got {other:?}"),
+        };
+        assert_eq!(failure.kind, FailureKind::OperationFailed, "{failure:?}");
+        let message = failure.message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains(&format!("{operation} requires a document revision")),
+            "{failure:?}"
+        );
+
+        let requests = network.requests();
+        assert_eq!(requests.len(), 1, "{operation}: {requests:?}");
+        assert_eq!(requests[0].method, NetworkMethod::Get);
+        assert_eq!(
+            requests[0].url,
+            "https://docs.googleapis.com/v1/documents/doc-1?includeTabsContent=true"
+        );
+        assert_eq!(requests[0].policy, policy);
+    }
 }
 
 #[tokio::test]
@@ -943,6 +1400,83 @@ async fn host_runtime_services_routes_google_slides_wasm_get_presentation_with_s
     assert_eq!(requests[0].body, Vec::<u8>::new());
     assert_eq!(requests[0].policy, policy);
     assert_google_bearer_header(&requests[0], "ya29.fake_fixture_token");
+}
+
+#[tokio::test]
+async fn host_runtime_services_maps_google_docs_sheets_and_slides_wasm_401_to_auth_required() {
+    let cases = [
+        (
+            "google-docs",
+            "google-docs.get_document",
+            "docs.googleapis.com",
+            "https://www.googleapis.com/auth/documents.readonly",
+            json!({"document_id": "doc-1"}),
+        ),
+        (
+            "google-sheets",
+            "google-sheets.get_spreadsheet",
+            "sheets.googleapis.com",
+            "https://www.googleapis.com/auth/spreadsheets.readonly",
+            json!({"spreadsheet_id": "sheet-1"}),
+        ),
+        (
+            "google-slides",
+            "google-slides.get_presentation",
+            "slides.googleapis.com",
+            "https://www.googleapis.com/auth/presentations.readonly",
+            json!({"presentation_id": "slides-1"}),
+        ),
+    ];
+
+    for (package_id, capability, host, required_scope, input) in cases {
+        let capability_id = CapabilityId::new(capability).unwrap();
+        let scope = sample_scope(InvocationId::new());
+        let network = RecordingNetworkHttpEgress::with_status_body(
+            401,
+            br#"{"error":{"status":"UNAUTHENTICATED","message":"Invalid Credentials"}}"#.to_vec(),
+        );
+        let secret_store = Arc::new(SecretStore::ephemeral());
+        let account_access_secret = SecretHandle::new("google_artifact_401_access").unwrap();
+        let required_scopes = vec![required_scope.to_string()];
+        let services = google_wasm_services_for_test!(
+            package_id,
+            google_policy(host),
+            network.clone(),
+            Arc::clone(&secret_store),
+            account_access_secret.clone(),
+            required_scopes.clone(),
+        );
+        secret_store
+            .put(
+                scope.clone(),
+                account_access_secret,
+                SecretMaterial::from("ya29.expired_fixture_token"),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let outcome = services
+            .host_runtime_for_local_testing()
+            .invoke_capability(wasm_runtime_request_for_scope(
+                capability_id.clone(),
+                scope,
+                input,
+            ))
+            .await
+            .unwrap();
+
+        let RuntimeCapabilityOutcome::AuthRequired(gate) = outcome else {
+            panic!("{package_id}: expected auth-required outcome, got {outcome:?}");
+        };
+        assert_eq!(gate.capability_id, capability_id);
+        assert_eq!(gate.credential_requirements.len(), 1);
+        let requirement = &gate.credential_requirements[0];
+        assert_eq!(requirement.provider, VendorId::new("google").unwrap());
+        assert_eq!(requirement.requester_extension.as_str(), package_id);
+        assert_eq!(requirement.provider_scopes, required_scopes);
+        assert_eq!(network.requests().len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -1334,10 +1868,9 @@ async fn bundled_github_wasm_executes_search_get_and_comment_operations() {
         json!({"query": "repo:nearai/ironclaw is:issue", "limit": 1}),
         Arc::clone(&search_http),
     );
-    assert_eq!(search.error, None);
+    assert_eq!(wasm_typed_failure(&search), None);
     let search_output: serde_json::Value = serde_json::from_str(
-        search
-            .output_json
+        wasm_output_json(&search)
             .as_deref()
             .expect("search should return compact JSON"),
     )
@@ -1363,9 +1896,9 @@ async fn bundled_github_wasm_executes_search_get_and_comment_operations() {
         json!({"owner": "nearai", "repo": "ironclaw", "issue_number": 2}),
         Arc::clone(&get_issue_http),
     );
-    assert_eq!(get_issue.error, None);
+    assert_eq!(wasm_typed_failure(&get_issue), None);
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(get_issue.output_json.as_deref().unwrap())
+        serde_json::from_str::<serde_json::Value>(wasm_output_json(&get_issue).as_deref().unwrap())
             .unwrap()["number"],
         json!(2)
     );
@@ -1391,10 +1924,10 @@ async fn bundled_github_wasm_executes_search_get_and_comment_operations() {
         }),
         Arc::clone(&comment_http),
     );
-    assert_eq!(comment.error, None);
+    assert_eq!(wasm_typed_failure(&comment), None);
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(comment.output_json.as_deref().unwrap()).unwrap()
-            ["body"],
+        serde_json::from_str::<serde_json::Value>(wasm_output_json(&comment).as_deref().unwrap())
+            .unwrap()["body"],
         json!("Reborn WASM comment")
     );
     assert_single_wasm_request(
@@ -1424,7 +1957,7 @@ async fn bundled_github_wasm_builds_query_from_structured_search_fields() {
         Arc::clone(&http),
     );
 
-    assert_eq!(execution.error, None);
+    assert_eq!(wasm_typed_failure(&execution), None);
     assert_single_wasm_request(
         &http,
         "GET",
@@ -1453,9 +1986,10 @@ async fn bundled_github_wasm_replies_to_pull_request_comment_under_pr_path() {
         Arc::clone(&http),
     );
 
-    assert_eq!(reply.error, None);
+    assert_eq!(wasm_typed_failure(&reply), None);
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(reply.output_json.as_deref().unwrap()).unwrap()["body"],
+        serde_json::from_str::<serde_json::Value>(wasm_output_json(&reply).as_deref().unwrap())
+            .unwrap()["body"],
         json!("Reply from Reborn")
     );
     assert_single_wasm_request(
@@ -1486,9 +2020,9 @@ async fn bundled_github_wasm_returns_json_for_empty_success_responses() {
         Arc::clone(&http),
     );
 
-    assert_eq!(dispatch.error, None);
+    assert_eq!(wasm_typed_failure(&dispatch), None);
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(dispatch.output_json.as_deref().unwrap())
+        serde_json::from_str::<serde_json::Value>(wasm_output_json(&dispatch).as_deref().unwrap())
             .unwrap(),
         json!({"status": 204})
     );
@@ -1612,7 +2146,7 @@ async fn bundled_github_wasm_builds_create_repo_fork_and_release_requests() {
         }),
         Arc::clone(&create_repo_http),
     );
-    assert_eq!(create_repo.error, None);
+    assert_eq!(wasm_typed_failure(&create_repo), None);
     assert_single_wasm_request_json_body(
         &create_repo_http,
         "POST",
@@ -1635,7 +2169,7 @@ async fn bundled_github_wasm_builds_create_repo_fork_and_release_requests() {
         json!({"limit": 2}),
         Arc::clone(&list_my_repos_http),
     );
-    assert_eq!(list_my_repos.error, None);
+    assert_eq!(wasm_typed_failure(&list_my_repos), None);
     assert_single_wasm_request(
         &list_my_repos_http,
         "GET",
@@ -1659,7 +2193,7 @@ async fn bundled_github_wasm_builds_create_repo_fork_and_release_requests() {
         }),
         Arc::clone(&fork_http),
     );
-    assert_eq!(fork.error, None);
+    assert_eq!(wasm_typed_failure(&fork), None);
     assert_single_wasm_request_json_body(
         &fork_http,
         "POST",
@@ -1691,7 +2225,7 @@ async fn bundled_github_wasm_builds_create_repo_fork_and_release_requests() {
         }),
         Arc::clone(&release_http),
     );
-    assert_eq!(release.error, None);
+    assert_eq!(wasm_typed_failure(&release), None);
     assert_single_wasm_request_json_body(
         &release_http,
         "POST",
@@ -1721,9 +2255,9 @@ async fn bundled_github_wasm_get_authenticated_user_uses_user_endpoint() {
         Arc::clone(&http),
     );
 
-    assert_eq!(user.error, None);
+    assert_eq!(wasm_typed_failure(&user), None);
     let user: serde_json::Value =
-        serde_json::from_str(user.output_json.as_deref().unwrap()).unwrap();
+        serde_json::from_str(wasm_output_json(&user).as_deref().unwrap()).unwrap();
     assert_eq!(user["login"], json!("serrrfirat"));
     assert_eq!(user["type"], json!("User"));
     assert_single_wasm_request(&http, "GET", "https://api.github.com/user", None);
@@ -1753,6 +2287,272 @@ async fn bundled_github_wasm_rejects_relative_file_path_segments_before_egress()
     assert!(
         http.requests().unwrap().is_empty(),
         "relative path segment validation should fail before GitHub egress"
+    );
+}
+
+#[tokio::test]
+async fn host_runtime_services_normalize_bundled_github_text_file_content() {
+    let capability_id = CapabilityId::new("github.get_file_content").unwrap();
+    let scope = sample_scope(InvocationId::new());
+    let network = RecordingNetworkHttpEgress::with_body(
+        br#"{
+            "path":"src/main.rs",
+            "type":"file",
+            "encoding":"base64",
+            "content":"Zm4gbWFpbigpIHt9"
+        }"#
+        .to_vec(),
+    );
+    let secret_store = Arc::new(SecretStore::ephemeral());
+    let account_access_secret = SecretHandle::new("github_manual_access").unwrap();
+    let services = github_wasm_services_for_test!(
+        network.clone(),
+        Arc::clone(&secret_store),
+        account_access_secret.clone(),
+    );
+    secret_store
+        .put(
+            scope.clone(),
+            account_access_secret,
+            SecretMaterial::from("ghp_fake_fixture_token"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let outcome = services
+        .host_runtime_for_local_testing()
+        .invoke_capability(wasm_runtime_request_for_scope(
+            capability_id.clone(),
+            scope,
+            json!({
+                "owner": "nearai",
+                "repo": "ironclaw",
+                "path": "src/main.rs",
+                "ref": "main"
+            }),
+        ))
+        .await
+        .unwrap();
+
+    match outcome {
+        RuntimeCapabilityOutcome::Completed(completed) => {
+            assert_eq!(completed.capability_id, capability_id);
+            assert_eq!(completed.output["content"], json!("fn main() {}"));
+            assert_eq!(completed.output["encoding"], json!("utf-8"));
+            assert!(completed.output.get("blob").is_none());
+        }
+        other => panic!("expected completed outcome, got {other:?}"),
+    }
+    let requests = network.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, NetworkMethod::Get);
+    assert_eq!(
+        requests[0].url,
+        "https://api.github.com/repos/nearai/ironclaw/contents/src/main.rs?ref=main"
+    );
+}
+
+#[tokio::test]
+async fn host_runtime_services_marks_bundled_github_binary_file_content_unsupported() {
+    let capability_id = CapabilityId::new("github.get_file_content").unwrap();
+    let scope = sample_scope(InvocationId::new());
+    let network = RecordingNetworkHttpEgress::with_body(
+        br#"{
+            "path":"assets/data.bin",
+            "type":"file",
+            "encoding":"base64",
+            "content":"//4="
+        }"#
+        .to_vec(),
+    );
+    let secret_store = Arc::new(SecretStore::ephemeral());
+    let account_access_secret = SecretHandle::new("github_manual_access").unwrap();
+    let services = github_wasm_services_for_test!(
+        network.clone(),
+        Arc::clone(&secret_store),
+        account_access_secret.clone(),
+    );
+    secret_store
+        .put(
+            scope.clone(),
+            account_access_secret,
+            SecretMaterial::from("ghp_fake_fixture_token"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let outcome = services
+        .host_runtime_for_local_testing()
+        .invoke_capability(wasm_runtime_request_for_scope(
+            capability_id.clone(),
+            scope,
+            json!({
+                "owner": "nearai",
+                "repo": "ironclaw",
+                "path": "assets/data.bin"
+            }),
+        ))
+        .await
+        .unwrap();
+
+    match outcome {
+        RuntimeCapabilityOutcome::Completed(completed) => {
+            assert_eq!(completed.capability_id, capability_id);
+            assert_eq!(completed.output["encoding"], json!("binary_unsupported"));
+            assert!(completed.output.get("content").is_none());
+            assert!(completed.output.get("blob").is_none());
+        }
+        other => panic!("expected completed outcome, got {other:?}"),
+    }
+    let requests = network.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, NetworkMethod::Get);
+    assert_eq!(requests[0].policy, github_policy());
+    assert_github_token_header(&requests[0], "ghp_fake_fixture_token");
+    assert_eq!(
+        requests[0].url,
+        "https://api.github.com/repos/nearai/ironclaw/contents/assets/data.bin"
+    );
+}
+
+#[tokio::test]
+async fn host_runtime_services_maps_bundled_github_malformed_file_content_to_operation_failed() {
+    let encoded_blob = "%%%not-base64%%%";
+    let capability_id = CapabilityId::new("github.get_file_content").unwrap();
+    let scope = sample_scope(InvocationId::new());
+    let network = RecordingNetworkHttpEgress::with_body(
+        format!(
+            r#"{{"path":"src/main.rs","type":"file","encoding":"base64","content":"{encoded_blob}"}}"#
+        )
+        .into_bytes(),
+    );
+    let secret_store = Arc::new(SecretStore::ephemeral());
+    let account_access_secret = SecretHandle::new("github_manual_access").unwrap();
+    let services = github_wasm_services_for_test!(
+        network.clone(),
+        Arc::clone(&secret_store),
+        account_access_secret.clone(),
+    );
+    secret_store
+        .put(
+            scope.clone(),
+            account_access_secret,
+            SecretMaterial::from("ghp_fake_fixture_token"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let outcome = services
+        .host_runtime_for_local_testing()
+        .invoke_capability(wasm_runtime_request_for_scope(
+            capability_id.clone(),
+            scope,
+            json!({
+                "owner": "nearai",
+                "repo": "ironclaw",
+                "path": "src/main.rs"
+            }),
+        ))
+        .await
+        .unwrap();
+
+    let failure = match outcome {
+        RuntimeCapabilityOutcome::Failed(failure) => failure,
+        other => panic!("expected failed outcome, got {other:?}"),
+    };
+    assert_eq!(failure.capability_id, capability_id);
+    assert_eq!(failure.kind, FailureKind::OperationFailed);
+    assert!(
+        failure.message.as_deref().is_some_and(
+            |message| message.starts_with("provider error code: github_api_invalid_response")
+        ),
+        "malformed provider output should retain only its sanitized error code: {failure:?}"
+    );
+    assert!(!format!("{failure:?}").contains(encoded_blob));
+
+    let requests = network.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, NetworkMethod::Get);
+    assert_eq!(requests[0].policy, github_policy());
+    assert_github_token_header(&requests[0], "ghp_fake_fixture_token");
+    assert_eq!(
+        requests[0].url,
+        "https://api.github.com/repos/nearai/ironclaw/contents/src/main.rs"
+    );
+}
+
+#[tokio::test]
+async fn bundled_github_wasm_marks_binary_file_content_unsupported() {
+    let http = Arc::new(RecordingWasmHostHttp::ok(WasmHttpResponse {
+        status: 200,
+        headers_json: "{}".to_string(),
+        body: br#"{
+            "path":"assets/data.bin",
+            "type":"file",
+            "encoding":"base64",
+            "content":"//4="
+        }"#
+        .to_vec(),
+    }));
+
+    let file = execute_bundled_github_wasm(
+        "github.get_file_content",
+        json!({
+            "owner": "nearai",
+            "repo": "ironclaw",
+            "path": "assets/data.bin"
+        }),
+        Arc::clone(&http),
+    );
+
+    assert_eq!(wasm_typed_failure(&file), None);
+    let file: serde_json::Value =
+        serde_json::from_str(wasm_output_json(&file).as_deref().unwrap()).unwrap();
+    assert_eq!(file["encoding"], json!("binary_unsupported"));
+    assert!(file.get("content").is_none());
+    assert!(file.get("blob").is_none());
+    assert_single_wasm_request(
+        &http,
+        "GET",
+        "https://api.github.com/repos/nearai/ironclaw/contents/assets/data.bin",
+        None,
+    );
+}
+
+#[tokio::test]
+async fn bundled_github_wasm_surfaces_malformed_file_content_as_typed_failure() {
+    let encoded_blob = "%%%not-base64%%%";
+    let http = Arc::new(RecordingWasmHostHttp::ok(WasmHttpResponse {
+        status: 200,
+        headers_json: "{}".to_string(),
+        body: format!(
+            r#"{{"path":"src/main.rs","type":"file","encoding":"base64","content":"{encoded_blob}"}}"#
+        )
+        .into_bytes(),
+    }));
+
+    let file = execute_bundled_github_wasm(
+        "github.get_file_content",
+        json!({
+            "owner": "nearai",
+            "repo": "ironclaw",
+            "path": "src/main.rs"
+        }),
+        Arc::clone(&http),
+    );
+
+    let failure = wasm_typed_failure(&file).expect("malformed base64 must be a typed failure");
+    assert_eq!(failure.kind, WitErrorKind::OperationFailed);
+    assert!(failure.code.is_some());
+    assert!(!format!("{file:?}").contains(encoded_blob));
+    assert_single_wasm_request(
+        &http,
+        "GET",
+        "https://api.github.com/repos/nearai/ironclaw/contents/src/main.rs",
+        None,
     );
 }
 
@@ -1815,23 +2615,23 @@ async fn bundled_github_wasm_sanitizes_host_http_and_api_failures() {
             RecordingWasmHostHttp::err(WasmHostError::Unavailable(
                 "missing auth token ghp_fake_fixture_token".to_string(),
             )),
-            "AuthRequired",
+            "github_api_executor_failed",
         ),
         (
             RecordingWasmHostHttp::err(WasmHostError::Failed(
                 "deadline exceeded while token ghp_fake_fixture_token was present".to_string(),
             )),
-            "AuthRequired",
+            "github_api_request_failed",
         ),
         (
             RecordingWasmHostHttp::err(WasmHostError::Failed("redirect blocked".to_string())),
-            "github_api_redirect_denied",
+            "github_api_request_failed",
         ),
         (
             RecordingWasmHostHttp::err(WasmHostError::FailedAfterRequestSent(
                 "response body too large".to_string(),
             )),
-            "github_api_body_limit",
+            "github_api_request_failed",
         ),
         (
             RecordingWasmHostHttp::err(WasmHostError::Denied(
@@ -1874,6 +2674,48 @@ async fn bundled_github_wasm_sanitizes_host_http_and_api_failures() {
     }
 }
 
+/// The 401 auth-required path is the one status GitHub's guest carries a
+/// provider `message` onto the typed `guest-failure` for (see
+/// `request.rs::LAST_ERROR_MESSAGE`), specifically so the auth gate has a
+/// diagnostic. That message is guest-authored, sandbox-exit-scrubbed text —
+/// unlike the generic host-transport cases above (asserted via `Debug`),
+/// this pins the scrub against the actual `guest-failure.message` field a
+/// 401 body can carry a credential-shaped token in.
+#[tokio::test]
+async fn bundled_github_wasm_scrubs_credential_shaped_token_from_401_message() {
+    let leaked_token = "ghp_fakefixturetoken1234567890abcdefghij";
+    let http = RecordingWasmHostHttp::ok(WasmHttpResponse {
+        status: 401,
+        headers_json: "{}".to_string(),
+        body: format!(r#"{{"message":"Bad credentials: {leaked_token}"}}"#).into_bytes(),
+    });
+
+    let execution = execute_bundled_github_wasm(
+        "github.search_issues",
+        json!({"query": "repo:nearai/ironclaw is:issue", "limit": 1}),
+        Arc::new(http),
+    );
+
+    assert_eq!(
+        structured_wasm_error_code(&execution).as_deref(),
+        Some("github_api_error_status_401")
+    );
+    let failure = wasm_typed_failure(&execution).expect("401 must produce a typed failure");
+    assert_eq!(failure.kind, WitErrorKind::AuthRequired);
+    let message = failure
+        .message
+        .as_deref()
+        .expect("401 body message must be carried onto the guest-failure");
+    assert!(
+        !message.contains(leaked_token),
+        "gate diagnostic message must not leak the credential-shaped token, got: {message:?}"
+    );
+    assert!(
+        !format!("{execution:?}").contains(leaked_token),
+        "guest-visible failure must not leak credential material"
+    );
+}
+
 #[tokio::test]
 async fn bundled_github_wasm_leaves_success_json_for_host_output_decode() {
     let execution = execute_bundled_github_wasm(
@@ -1886,8 +2728,8 @@ async fn bundled_github_wasm_leaves_success_json_for_host_output_decode() {
         })),
     );
 
-    assert_eq!(execution.output_json.as_deref(), Some("not-json"));
-    assert_eq!(execution.error, None);
+    assert_eq!(wasm_output_json(&execution).as_deref(), Some("not-json"));
+    assert_eq!(wasm_typed_failure(&execution), None);
 }
 
 #[tokio::test]
@@ -1902,7 +2744,7 @@ async fn bundled_github_wasm_rejects_malformed_compacted_search_response() {
         })),
     );
 
-    assert_eq!(execution.output_json, None);
+    assert_eq!(wasm_output_json(&execution), None);
     assert_eq!(
         structured_wasm_error_code(&execution).as_deref(),
         Some("github_api_invalid_response")
@@ -1919,14 +2761,14 @@ fn bundled_google_drive_wasm_rejects_invalid_context_derived_dispatch_inputs() {
 
     let missing_context = execute_bundled_google_drive_wasm(json!({}), None, Arc::clone(&http));
     assert_eq!(
-        wasm_error_code_or_text(&missing_context).as_deref(),
+        structured_wasm_error_code(&missing_context).as_deref(),
         Some("missing_invocation_context")
     );
 
     let malformed_context =
         execute_bundled_google_drive_wasm(json!({}), Some("not-json"), Arc::clone(&http));
     assert_eq!(
-        wasm_error_code_or_text(&malformed_context).as_deref(),
+        structured_wasm_error_code(&malformed_context).as_deref(),
         Some("invalid_invocation_context")
     );
 
@@ -1936,7 +2778,7 @@ fn bundled_google_drive_wasm_rejects_invalid_context_derived_dispatch_inputs() {
         Arc::clone(&http),
     );
     assert_eq!(
-        wasm_error_code_or_text(&unsupported_capability).as_deref(),
+        structured_wasm_error_code(&unsupported_capability).as_deref(),
         Some("unsupported_google_drive_capability")
     );
 
@@ -1946,7 +2788,7 @@ fn bundled_google_drive_wasm_rejects_invalid_context_derived_dispatch_inputs() {
         Arc::clone(&http),
     );
     assert_eq!(
-        wasm_error_code_or_text(&action_collision).as_deref(),
+        structured_wasm_error_code(&action_collision).as_deref(),
         Some("invalid_parameters")
     );
 
@@ -1963,25 +2805,27 @@ fn assert_failed_outcome(outcome: RuntimeCapabilityOutcome, expected_kind: Failu
     }
 }
 
-fn structured_wasm_error_code(execution: &WitToolExecution) -> Option<String> {
-    let error = execution.error.as_deref()?;
-    let parsed: serde_json::Value =
-        serde_json::from_str(error).expect("WASM guest errors are structured JSON");
-    assert!(
-        parsed["kind"].as_str().is_some_and(|kind| !kind.is_empty()),
-        "structured WASM guest error must include a non-empty kind"
-    );
-    parsed["code"].as_str().map(str::to_string)
+/// The bundled `github.wasm`/`google-drive.wasm` fixtures are compiled
+/// against the typed near:agent@0.4.1 world, so every execution in this file
+/// lands in `WitToolOutcome::Success`/`Failure` — the only two variants
+/// `WitToolOutcome` has.
+fn wasm_output_json(execution: &WitToolExecution) -> Option<String> {
+    match &execution.outcome {
+        WitToolOutcome::Success(output) => Some(output.clone()),
+        WitToolOutcome::Failure(_) => None,
+    }
 }
 
-fn wasm_error_code_or_text(execution: &WitToolExecution) -> Option<String> {
-    let error = execution.error.as_deref()?;
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(error)
-        && let Some(code) = parsed["code"].as_str()
-    {
-        return Some(code.to_string());
+fn wasm_typed_failure(execution: &WitToolExecution) -> Option<&WitGuestFailure> {
+    match &execution.outcome {
+        WitToolOutcome::Failure(failure) => Some(failure),
+        WitToolOutcome::Success(_) => None,
     }
-    Some(error.to_string())
+}
+
+fn structured_wasm_error_code(execution: &WitToolExecution) -> Option<String> {
+    let failure = wasm_typed_failure(execution)?;
+    failure.code.clone()
 }
 
 #[derive(Debug, Clone)]
@@ -2483,6 +3327,19 @@ fn google_first_party_trust_policy(package_id: &str) -> HostTrustPolicy {
         ),
     ]))])
     .unwrap()
+}
+
+fn assert_github_token_header(request: &NetworkHttpRequest, expected_token: &str) {
+    assert_eq!(
+        request
+            .headers
+            .iter()
+            .find(|(name, _)| name == "authorization"),
+        Some(&(
+            "authorization".to_string(),
+            format!("token {expected_token}"),
+        ))
+    );
 }
 
 fn assert_google_bearer_header(request: &NetworkHttpRequest, expected_token: &str) {

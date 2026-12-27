@@ -1,4 +1,3 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import vm from "node:vm";
@@ -48,11 +47,14 @@ function response(frame, { flowId = "flow-1" } = {}) {
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 function tForTest(key, params = {}) {
-  const rendered = Object.entries(params).reduce(
-    (text, [name, value]) => text.replace(`{${name}}`, String(value)),
-    key,
+  const translations = {
+    "deviceLink.personalDisclosure":
+      "Link your personal {name} account as a third-party device. When you ask IronClaw, it can read your {name} chats and send messages that recipients see as coming from you. Revoke access at any time in {name} Settings → Devices.",
+  };
+  return Object.entries(params).reduce(
+    (text, [name, value]) => text.replaceAll(`{${name}}`, String(value)),
+    translations[key] || key,
   );
-  return rendered;
 }
 
 function createHarness({ startResponses = [], pollResponses = [], submitResponses = [] } = {}) {
@@ -72,7 +74,7 @@ function createHarness({ startResponses = [], pollResponses = [], submitResponse
     return value;
   };
 
-  const context = {
+  const context: vm.Context = {
     Button: "button",
     LinkPayloadPanel() {},
     globalThis: {},
@@ -241,6 +243,27 @@ test("DeviceLinkPanel renders the QR display step through the shared payload pan
   assert.ok(stringify(rendered).includes("Scan this from your device settings."));
 });
 
+test("DeviceLinkPanel explains personal-account authority in every entry point", async () => {
+  const harness = createHarness({
+    startResponses: [response(wireFrame({ qr_payload: "scheme://login?token=AAAA" }))],
+  });
+  const props = { displayName: "Telegram" };
+  const expectedDisclosure =
+    "Link your personal Telegram account as a third-party device. When you ask IronClaw, it can read your Telegram chats and send messages that recipients see as coming from you. Revoke access at any time in Telegram Settings → Devices.";
+
+  const loading = harness.render(props);
+  assert.ok(
+    stringify(loading).includes(expectedDisclosure),
+    "the loading state must disclose the personal-account authority before linking starts",
+  );
+
+  const rendered = await harness.mount(props);
+  assert.ok(
+    stringify(rendered).includes(expectedDisclosure),
+    "the settled shared panel carries the disclosure into Extensions, chat, and onboarding",
+  );
+});
+
 test("DeviceLinkPanel renders the awaiting-vendor step and paces polling from the vendor back-off", async () => {
   const harness = createHarness({
     startResponses: [
@@ -269,11 +292,15 @@ test("DeviceLinkPanel renders the awaiting-vendor step and paces polling from th
 });
 
 test("DeviceLinkPanel renders each input step with the affordance its kind requires", async () => {
-  for (const [kind, expected] of [
+  const cases: Array<[
+    string,
+    { type: string; autoComplete: string },
+  ]> = [
     [DEVICE_LINK_INPUT_KINDS.identifier, { type: "tel", autoComplete: "tel" }],
     [DEVICE_LINK_INPUT_KINDS.code, { type: "text", autoComplete: "one-time-code" }],
     [DEVICE_LINK_INPUT_KINDS.password, { type: "password", autoComplete: "current-password" }],
-  ]) {
+  ];
+  for (const [kind, expected] of cases) {
     const frame = alternateOffered({
       step: DEVICE_LINK_STEPS.inputRequired,
       input_kind: kind,
@@ -803,7 +830,7 @@ test("DeviceLinkPanel offers 'start again' on a restartable failure and refuses 
           restartable: true,
         }),
       ),
-      response(wireFrame({ qr_payload: "scheme://login?token=RETRY" }, { flowId: "flow-2" })),
+      response(wireFrame({ qr_payload: "scheme://login?token=RETRY" }), { flowId: "flow-2" }),
     ],
   });
 
@@ -860,6 +887,32 @@ test("DeviceLinkPanel offers 'start again' on a restartable failure and refuses 
     "an existing owner is explained separately from an ineligible vendor account",
   );
   assert.ok(!stringify(conflictView).includes("deviceLink.startAgain"));
+
+  // A deployment the administrator never configured for this surface (#7955):
+  // the card names who can act and must not claim the user's account cannot be
+  // linked — nothing is wrong with the account.
+  const unconfigured = createHarness({
+    startResponses: [
+      response(
+        wireFrame({
+          step: DEVICE_LINK_STEPS.failed,
+          instructions: "Example linking has not been set up by an administrator on this deployment.",
+          error_code: "not_configured",
+          restartable: false,
+        }),
+      ),
+    ],
+  });
+  const unconfiguredView = stringify(await unconfigured.mount());
+  assert.ok(
+    unconfiguredView.includes("deviceLink.error.not_configured"),
+    "the typed code adds the administrator remedy",
+  );
+  assert.ok(!unconfiguredView.includes("deviceLink.startAgain"));
+  assert.ok(
+    !unconfiguredView.includes("deviceLink.cannotRetry"),
+    "an operator omission must not be presented as an account that cannot be linked",
+  );
 });
 
 test("DeviceLinkPanel surfaces a failed start as a retryable error rather than a blank card", async () => {

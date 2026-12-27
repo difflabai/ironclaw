@@ -12,16 +12,16 @@ module = "wasm/slack_user_tool.wasm"
 [admin_configuration]
 group_id = "extension.slack"
 display_name = "Slack deployment configuration"
-description = "Deployment credentials and routing configuration for the Slack channel."
+description = "Deployment credentials for the Slack workspace bot, from your app at api.slack.com/apps. Slack delivers events by webhook, so the instance must be reachable over public HTTPS — a local installation needs a tunnel (such as ngrok or Cloudflare Tunnel) in front of it. Each person connects their own Slack account separately, from the Extensions page."
 fields = [
-  { handle = "slack_bot_token", label = "Bot token", secret = true, required = true },
-  { handle = "slack_signing_secret", label = "Signing secret", secret = true, required = true },
-  { handle = "slack_team_id", label = "Workspace (team) ID", secret = false, required = true },
-  { handle = "slack_api_app_id", label = "App ID", secret = false, required = true },
-  { handle = "slack_installation_id", label = "Installation ID", secret = false, required = true },
-  { handle = "slack_bot_user_id", label = "Bot user ID", secret = false, required = true },
-  { handle = "slack_oauth_client_id", label = "OAuth client ID", secret = false, required = true },
-  { handle = "slack_oauth_client_secret", label = "OAuth client secret", secret = true, required = true },
+  { handle = "slack_bot_token", label = "Bot token", secret = true, required = true, description = "The Bot User OAuth Token (xoxb-…) under OAuth & Permissions, available once the app is installed to your workspace." },
+  { handle = "slack_signing_secret", label = "Signing secret", secret = true, required = true, description = "From Basic Information → App Credentials. Used to verify that incoming requests really came from Slack." },
+  { handle = "slack_team_id", label = "Workspace (team) ID", secret = false, required = true, description = "Your workspace id (T…) — also the team_id in every Events API payload." },
+  { handle = "slack_api_app_id", label = "App ID", secret = false, required = true, description = "From Basic Information → App ID (A…) — also the api_app_id in Events API payloads." },
+  { handle = "slack_installation_id", label = "Installation ID", secret = false, required = true, description = "A stable label you choose for this app/workspace installation, e.g. slack-acme." },
+  { handle = "slack_bot_user_id", label = "Bot user ID", secret = false, required = true, description = "The bot's member id (U…), shown under App Home or returned by auth.test with the bot token." },
+  { handle = "slack_oauth_client_id", label = "OAuth client ID", secret = false, required = true, description = "From Basic Information → App Credentials. Used for personal (per-user) Slack authorization." },
+  { handle = "slack_oauth_client_secret", label = "OAuth client secret", secret = true, required = true, description = "From Basic Information → App Credentials, next to the client ID." },
 ]
 # Retired handles (run-acts-as-invoker): `slack_shared_subject_user_id`,
 # `slack_subject_routes`, and the interim `slack_allowed_channels` allowlist
@@ -348,13 +348,17 @@ display_name = "Slack messages"
 conversation_model = "continuous"
 commands = ["model", "status", "new", "stop", "interrupt"]
 
-# For a conversational vendor the two axes happen to share one mechanism — a
-# message in the conversation — which is exactly why the reply/delivery
-# distinction stayed invisible until a streaming channel existed. They are
-# still declared separately: `message` twice is a coincidence of transport,
-# not one concept.
+# The two output axes are declared separately because they are two concepts.
+# The reply half streams: the run's answer is published progressively into
+# Slack's native Agent surface (`agents.sessions.setStatus` → `chat.startStream`
+# → `chat.appendStream` → `chat.stopStream`), so the host reconciles the bound
+# `ReplySink` at every revision. The delivery half stays a plain message: an
+# out-of-band notice (a connect nudge, a busy hint, a gate prompt on the
+# message lane) is one `chat.postMessage`/`chat.postEphemeral` in the
+# conversation. A workspace whose app is not an Agent (`feature_disabled`)
+# fails the reply clearly — there is no conventional-message fallback.
 [channel.reply]
-transport = "message"
+transport = "stream"
 
 [channel.delivery]
 transport = "message"
@@ -402,6 +406,7 @@ methods = ["post"]
 credential_handle = "slack_bot_token"
 paths = [
   "/api/chat.postMessage",
+  "/api/chat.postEphemeral",
   "/api/chat.delete",
   "/api/conversations.open",
   "/api/files.completeUploadExternal",
@@ -410,6 +415,15 @@ paths = [
   # best-effort and never fails the run).
   "/api/reactions.add",
   "/api/reactions.remove",
+  # Native Agent reply surface (stream reply transport): one session status
+  # per run, one streaming message per run, appended by delta and closed
+  # with the terminal outcome. Every path is exact — the sink never calls a
+  # method the manifest does not name (pinned by
+  # tests/agent_app_manifest_lockstep.rs).
+  "/api/chat.startStream",
+  "/api/chat.appendStream",
+  "/api/chat.stopStream",
+  "/api/agents.sessions.setStatus",
 ]
 request_body_limit_bytes = 262144
 response_body_limit_bytes = 262144
@@ -418,6 +432,8 @@ response_body_limit_bytes = 262144
 # with recent conversation context at ingress. The bot needs the
 # channels:history-family scopes granted operator-side; when absent, Slack
 # returns missing_scope and the ping proceeds with no context.
+# conversations.replies is also the reply sink's read-back: after a transport
+# failure mid-append it re-reads the streaming message before appending more.
 [[channel.egress]]
 scheme = "https"
 host = "slack.com"

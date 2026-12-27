@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ironclaw_extension_contracts::channel_adapter::{
-    ChannelDelivery, ChannelError, ChannelIngress, ChannelReply, ChannelSurfaces, DeliveryReport,
-    InboundOutcome, OutboundEnvelope, VerifiedInbound,
+    ChannelDelivery, ChannelError, ChannelIngress, ChannelSurfaces, DeliveryReport, InboundOutcome,
+    OutboundEnvelope, VerifiedInbound,
 };
 use ironclaw_extension_contracts::device_link::{
     DeviceLinkAdapter, DeviceLinkContext, DeviceLinkError, DeviceLinkFlowId, DeviceLinkInput,
@@ -227,7 +227,7 @@ host = "api.acme.example"
 methods = ["post"]
 "#;
 
-const DEVICE_LINK_CHANNEL_MANIFEST: &str = r#"
+pub(crate) const DEVICE_LINK_CHANNEL_MANIFEST: &str = r#"
 schema_version = "reborn.extension_manifest.v3"
 id = "acme-link"
 name = "Acme Link"
@@ -564,9 +564,12 @@ impl ToolAdapter for FakeToolAdapter {
 /// what a lifecycle test observes now — through the egress it drives.
 #[derive(Default)]
 pub struct FakeChannelAdapter {
-    /// Counts `send_reply` + `deliver` calls, so a test can prove the
-    /// coordinator picked an axis rather than that "something was sent".
+    /// Counts `ReplySink::reconcile` calls, so a test can prove the
+    /// coordinator picked the reply axis rather than that "something was
+    /// sent".
     pub reply_calls: Arc<AtomicUsize>,
+    /// Counts `ChannelDelivery::deliver` calls — the delivery axis, kept
+    /// apart from `reply_calls` for the same reason.
     pub delivery_calls: Arc<AtomicUsize>,
 }
 
@@ -582,18 +585,6 @@ impl ChannelIngress for FakeChannelAdapter {
 }
 
 #[async_trait]
-impl ChannelReply for FakeChannelAdapter {
-    async fn send_reply(
-        &self,
-        _envelope: OutboundEnvelope,
-        _egress: &dyn RestrictedEgress,
-    ) -> Result<DeliveryReport, ChannelError> {
-        self.reply_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(DeliveryReport::default())
-    }
-}
-
-#[async_trait]
 impl ChannelDelivery for FakeChannelAdapter {
     async fn deliver(
         &self,
@@ -602,6 +593,28 @@ impl ChannelDelivery for FakeChannelAdapter {
     ) -> Result<DeliveryReport, ChannelError> {
         self.delivery_calls.fetch_add(1, Ordering::SeqCst);
         Ok(DeliveryReport::default())
+    }
+}
+
+#[async_trait]
+impl ironclaw_extension_contracts::reply::ReplySink for FakeChannelAdapter {
+    async fn reconcile(
+        &self,
+        request: ironclaw_extension_contracts::reply::ReplyReconcileRequest,
+        _egress: &dyn RestrictedEgress,
+    ) -> Result<ironclaw_extension_contracts::reply::ReplySinkReport, ChannelError> {
+        self.reply_calls.fetch_add(1, Ordering::SeqCst);
+        let checkpoint = ironclaw_extension_contracts::reply::ReplySinkCheckpoint::new(
+            1,
+            format!("fake:{}", request.revision.revision),
+        )
+        .expect("fake checkpoint is within its bound"); // safety: test-support fake with a fixed small payload.
+        Ok(
+            ironclaw_extension_contracts::reply::ReplySinkReport::applied(
+                Some(checkpoint),
+                ironclaw_extension_contracts::reply::ReplySinkEvidence::default(),
+            ),
+        )
     }
 }
 
@@ -616,10 +629,19 @@ impl FakeChannelAdapter {
             .with_delivery(adapter)
     }
 
-    /// The delivery-only shape: what an outbound-only manifest declares, and
-    /// what a `transport = "stream"` reply plus session ingress leaves.
+    /// The delivery-only shape: what an outbound-only manifest (no reply
+    /// section) declares.
     pub fn delivery_only() -> ChannelSurfaces {
         ChannelSurfaces::default().with_delivery(Arc::new(Self::default()))
+    }
+
+    /// A reply sink plus delivery: what a declared reply (either transport),
+    /// a delivery section, and session ingress require.
+    pub fn reply_and_delivery() -> ChannelSurfaces {
+        let adapter = Arc::new(Self::default());
+        ChannelSurfaces::default()
+            .with_reply(adapter.clone())
+            .with_delivery(adapter)
     }
 }
 
@@ -861,6 +883,8 @@ impl EgressFactory for FakeEgressFactory {
 pub struct RecordingEgressFactory {
     pub requests: Arc<Mutex<Vec<RestrictedEgressRequest>>>,
     status: Arc<AtomicU16>,
+    fail_url: Arc<Mutex<Option<String>>>,
+    delay: Arc<Mutex<Option<std::time::Duration>>>,
 }
 
 impl RecordingEgressFactory {
@@ -868,6 +892,8 @@ impl RecordingEgressFactory {
         Self {
             requests: Arc::new(Mutex::new(Vec::new())),
             status: Arc::new(AtomicU16::new(200)),
+            fail_url: Arc::new(Mutex::new(None)),
+            delay: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -875,6 +901,8 @@ impl RecordingEgressFactory {
         Self {
             requests: Arc::new(Mutex::new(Vec::new())),
             status: Arc::new(AtomicU16::new(500)),
+            fail_url: Arc::new(Mutex::new(None)),
+            delay: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -888,6 +916,26 @@ impl RecordingEgressFactory {
     pub fn set_status(&self, status: u16) {
         self.status.store(status, Ordering::SeqCst);
     }
+
+    /// Answer 500 to requests whose URL contains `substring`; every other
+    /// request keeps the default status. Lets a test fail one vendor call in
+    /// a multi-call lifecycle sequence.
+    pub fn fail_requests_matching(&self, substring: &str) {
+        *self
+            .fail_url
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(substring.to_string());
+    }
+
+    /// Delay every response by `delay` (after recording the request), so a
+    /// test can drive the lifecycle deadline deterministically under
+    /// `start_paused` tokio time.
+    pub fn set_delay(&self, delay: std::time::Duration) {
+        *self
+            .delay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(delay);
+    }
 }
 
 impl EgressFactory for RecordingEgressFactory {
@@ -900,6 +948,8 @@ impl EgressFactory for RecordingEgressFactory {
         Arc::new(RecordingEgress {
             requests: Arc::clone(&self.requests),
             status: Arc::clone(&self.status),
+            fail_url: Arc::clone(&self.fail_url),
+            delay: Arc::clone(&self.delay),
         })
     }
 }
@@ -907,6 +957,8 @@ impl EgressFactory for RecordingEgressFactory {
 struct RecordingEgress {
     requests: Arc<Mutex<Vec<RestrictedEgressRequest>>>,
     status: Arc<AtomicU16>,
+    fail_url: Arc<Mutex<Option<String>>>,
+    delay: Arc<Mutex<Option<std::time::Duration>>>,
 }
 
 #[async_trait]
@@ -915,12 +967,32 @@ impl RestrictedEgress for RecordingEgress {
         &self,
         request: RestrictedEgressRequest,
     ) -> Result<RestrictedEgressResponse, RestrictedEgressError> {
+        let failed = self
+            .fail_url
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_deref()
+            .is_some_and(|substring| request.url.contains(substring));
+        // Record BEFORE any delay: a call the deadline cuts off mid-flight
+        // must still be visible to assertions.
         self.requests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(request);
+        let delay = *self
+            .delay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         Ok(RestrictedEgressResponse {
-            status: self.status.load(Ordering::SeqCst),
+            retry_after: None,
+            status: if failed {
+                500
+            } else {
+                self.status.load(Ordering::SeqCst)
+            },
             body: b"{\"ok\":true}".to_vec(),
         })
     }

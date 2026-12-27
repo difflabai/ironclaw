@@ -1,4 +1,3 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { test } from "vitest";
 
@@ -35,6 +34,7 @@ test("SettingsToolbar supplies the controlled SearchField contract", () => {
     Button,
     FileReader: function FileReader() {},
     Icon,
+    InlineNotice() {},
     NoSupportedSettingsImportError: class extends Error {},
     React: {
       useCallback: (callback) => callback,

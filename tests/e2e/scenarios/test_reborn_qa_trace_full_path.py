@@ -7,6 +7,7 @@ the recorded model's final wording.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -61,6 +62,7 @@ from provider_operation_types import (
 from reborn_webui_harness import (
     YOLO_PROFILE,
     capability_preview_payload,
+    client_action_id,
     close_reborn_server,
     create_thread,
     enable_reborn_global_auto_approve,
@@ -388,6 +390,80 @@ async def _wait_for_trace_replay(mock_llm_server: str, timeout: float = 30) -> d
     )
 
 
+async def _submit_and_wait_for_trace_replay(
+    client,
+    server: str,
+    thread_id: str,
+    user_input: str,
+    mock_llm_server: str,
+    *,
+    timeout: float,
+) -> dict:
+    """Cancel an unfinished run so it cannot consume the next test's trace."""
+    submitted = await send_message(client, server, thread_id, user_input)
+    try:
+        return await _wait_for_trace_replay(mock_llm_server, timeout=timeout)
+    except BaseException as replay_error:
+        try:
+            response = await asyncio.shield(
+                client.post(
+                    f"{server}/api/webchat/v2/threads/{thread_id}"
+                    f"/runs/{submitted['run_id']}/cancel",
+                    json={
+                        "client_action_id": client_action_id(),
+                        "reason": "qa_trace_replay_failed",
+                    },
+                    timeout=15,
+                )
+            )
+            response.raise_for_status()
+        except Exception as cleanup_error:
+            replay_error.add_note(f"run cancellation also failed: {cleanup_error}")
+        raise
+
+
+async def test_trace_replay_failure_cancels_the_submitted_run(monkeypatch):
+    requests = []
+
+    class RecordingResponse:
+        def raise_for_status(self):
+            return None
+
+    class RecordingClient:
+        async def post(self, url, *, json, timeout):
+            requests.append((url, json, timeout))
+            return RecordingResponse()
+
+    async def fail_replay(_mock_llm_server, timeout):
+        raise AssertionError(f"synthetic replay timeout after {timeout}s")
+
+    async def accept_message(_client, _server, _thread_id, _user_input):
+        return {"run_id": "run-1"}
+
+    monkeypatch.setattr(sys.modules[__name__], "send_message", accept_message)
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_wait_for_trace_replay",
+        fail_replay,
+    )
+
+    with pytest.raises(AssertionError, match="synthetic replay timeout"):
+        await _submit_and_wait_for_trace_replay(
+            RecordingClient(),
+            "http://reborn.invalid",
+            "thread-1",
+            "user input",
+            "http://mock-llm.invalid",
+            timeout=120,
+        )
+
+    assert len(requests) == 1
+    url, body, request_timeout = requests[0]
+    assert url.endswith("/threads/thread-1/runs/run-1/cancel")
+    assert body["reason"] == "qa_trace_replay_failed"
+    assert request_timeout == 15
+
+
 async def _fetch_all_timeline_pages_with_retry(
     client: httpx.AsyncClient, server: str, thread_id: str
 ) -> dict:
@@ -501,6 +577,7 @@ async def test_slack_mutation_cleanup_covers_thread_replies(
                 )
 
 
+@pytest.mark.timeout(150)
 @pytest.mark.parametrize(
     "journey_case", PROVIDER_JOURNEY_RUNS, ids=PROVIDER_JOURNEY_RUN_IDS
 )
@@ -563,10 +640,16 @@ async def _replay_qa_journey_provider_leg(
 
     async with httpx.AsyncClient(headers=reborn_bearer_headers()) as client:
         thread_id = await create_thread(client, server)
-        await send_message(client, server, thread_id, user_input)
 
         replay_timeout = journey_case.replay.timeout_seconds
-        replay = await _wait_for_trace_replay(mock_llm_server, timeout=replay_timeout)
+        replay = await _submit_and_wait_for_trace_replay(
+            client,
+            server,
+            thread_id,
+            user_input,
+            mock_llm_server,
+            timeout=replay_timeout,
+        )
         assistant = await wait_for_assistant_message(
             client, server, thread_id, timeout=replay_timeout
         )
@@ -693,6 +776,7 @@ def _provider_operation_cases_for_shard():
     ]
 
 
+@pytest.mark.timeout(150)
 @pytest.mark.parametrize(
     "operation_case",
     _provider_operation_cases_for_shard(),
@@ -734,13 +818,14 @@ async def test_provider_operation_case_executes_with_provider_readback(
 
     async with httpx.AsyncClient(headers=reborn_bearer_headers()) as client:
         thread_id = await create_thread(client, server)
-        await send_message(
+        replay = await _submit_and_wait_for_trace_replay(
             client,
             server,
             thread_id,
             trace["steps"][0]["response"]["content"],
+            mock_llm_server,
+            timeout=120,
         )
-        replay = await _wait_for_trace_replay(mock_llm_server, timeout=120)
         await wait_for_assistant_message(client, server, thread_id, timeout=120)
         timeline = await _fetch_all_timeline_pages_with_retry(client, server, thread_id)
 
@@ -760,14 +845,15 @@ async def test_provider_operation_case_executes_with_provider_readback(
         # The full-path OAuth exchange deliberately returns this account token;
         # EMULATE_GOOGLE_BEARER is used only by the test's provider readback.
         "google": GOOGLE_PROVIDER_OPERATION_BEARER,
-        "github": EMULATE_GITHUB_BEARER,
     }.get(operation_case.provider_service)
     assert_provider_request_evidence(
         operation_case,
         proxy.state["requests"],
         expected_bearer=expected_bearer,
         expected_credential_fingerprint=(
-            reborn_provider_operation_server["slack_account_fingerprint"]
+            hashlib.sha256(f"token {EMULATE_GITHUB_BEARER}".encode()).hexdigest()[:12]
+            if operation_case.provider_service == "github"
+            else reborn_provider_operation_server["slack_account_fingerprint"]
             if operation_case.provider_service == "slack"
             else None
         ),
@@ -790,6 +876,7 @@ async def test_provider_operation_case_executes_with_provider_readback(
     }
 
 
+@pytest.mark.timeout(150)
 @pytest.mark.parametrize(
     "fault_case",
     PROVIDER_FAULT_CASES,
@@ -827,13 +914,14 @@ async def test_provider_fault_profile_preserves_safe_operation_outcomes(
 
     async with httpx.AsyncClient(headers=reborn_bearer_headers()) as client:
         thread_id = await create_thread(client, server)
-        await send_message(
+        replay = await _submit_and_wait_for_trace_replay(
             client,
             server,
             thread_id,
             trace["steps"][0]["response"]["content"],
+            mock_llm_server,
+            timeout=120,
         )
-        replay = await _wait_for_trace_replay(mock_llm_server, timeout=120)
         await wait_for_assistant_message(client, server, thread_id, timeout=120)
         timeline = await _fetch_all_timeline_pages_with_retry(client, server, thread_id)
 

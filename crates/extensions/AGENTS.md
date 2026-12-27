@@ -1,6 +1,6 @@
 # `crates/extensions/` — everything "installable package"
 
-**Layer(s):** substrates (`ironclaw_extension_registry`, both memory providers) · runtimes (`ironclaw_extension_support`) · loops (`ironclaw_extension_host`) · products (`ironclaw_extension_manager`, the channel packages) · **Crates:** 10 (re-derive: `ls -d crates/extensions/*/` for the family crates, `ls -d crates/extensions/packages/*/` for the 15 packages, of which 5 carry crates) · **May depend on:** downward only, per crate — the registry reaches contracts + `ironclaw_filesystem`; the host reaches kernel, domains, and loop; packages reach contracts (+ the domain contract a provider implements) · **Depended on by:** the binary (`ironclaw_cli`) and `ironclaw_composition`; the registry additionally by kernel/lanes/loop/events crates that read manifest vocabulary; `ironclaw_webui` holds one sanctioned edge onto the host (pairing).
+**Layer(s):** substrates (`ironclaw_extension_registry`, both memory providers) · runtimes (`ironclaw_extension_support`) · loops (`ironclaw_extension_host`) · products (`ironclaw_extension_manager`, the channel packages) · **Crates:** 9 (re-derive: `find crates/extensions -maxdepth 3 -name Cargo.toml | wc -l` — 4 family crates + 5 crate-bearing packages under `ls -d crates/extensions/packages/*/`, which lists 15 packages total) · **May depend on:** downward only, per crate — the registry reaches contracts + `ironclaw_filesystem`; the host reaches kernel, domains, and loop; packages reach contracts (+ the domain contract a provider implements) · **Depended on by:** the binary (`ironclaw_cli`) and `ironclaw_composition`; the registry additionally by kernel/lanes/loop/events crates that read manifest vocabulary; `ironclaw_webui` holds one sanctioned edge onto the host (pairing).
 
 ## What this family is
 
@@ -15,45 +15,25 @@ generic changes.
 
 ## The unified extension model (read this before touching anything here)
 
-This is the most misunderstood area of the codebase. The model, in five rules:
+This is the most misunderstood area of the codebase. See root `AGENTS.md` →
+"Extension/Auth Invariants" for the canonical model: the top-level product
+object is always an extension, a channel is one capability surface an
+extension's manifest declares, runtime (`wasm`/`mcp`/`first_party`) is
+implementation and never taxonomy, `ExtensionId` vs `VendorId` are never
+conflated, and there is no separate channel registry or extension `kind` wire
+string (`reborn_retired_taxonomy.rs` pins that vocabulary at zero). What
+follows here is family-specific and has no root-file counterpart:
 
-1. **The top-level product object is always an *extension*.** A *channel* is
-   not a sibling product type — it is one **capability surface** an extension's
-   manifest declares, exactly like tools and auth. The surface vocabulary is
-   `CapabilitySurfaceKind` (`tool` / `channel` / `auth`, + reserved kinds) in
-   `crates/contracts/ironclaw_extension_contracts/src/surface.rs`. At most one
-   channel surface exists per extension.
-2. **Runtime is implementation, never taxonomy.** `[runtime] kind =
-   "first_party" | "wasm"` (or an `[mcp]` section for hosted-MCP extensions) says
-   how the extension's code *loads*. Every loader produces the identical binding
-   shape (`ExtensionBindings`, `crates/extensions/ironclaw_extension_host/src/entrypoint.rs`);
-   nothing in the registry, host, or manager branches on which loader built an
-   extension.
-3. **Two identities, never conflated.** `ExtensionId` (`slack`, `gmail`,
-   `github`) is the product/installed identity. `VendorId` (`slack`, `google`,
-   `github`) is the credential-authority namespace — the manifest field is
-   `vendor = "…"`, and one vendor may back many extensions: six manifests here
-   declare `[auth.google]` (gmail + google-calendar/docs/drive/sheets/slides;
-   count them with `rg -l '^\[auth\.google\]' crates/extensions/packages/*/manifest.toml`).
-   Both newtypes live in `ironclaw_host_api::ids`. (Older docs call `VendorId`
-   "`ProviderId`" — the stored id strings are unchanged, and some struct fields
-   still read `provider`.)
-4. **Surfaces are derived, never stored as a parallel taxonomy.** The manifest
+1. **Surfaces are derived, never stored as a parallel taxonomy.** The manifest
    (`schema_version = "reborn.extension_manifest.v3"`) compiles once per install
    into a resolved, digested record; production projection reads the resolved
    record, never re-parsed TOML.
-5. **The retired vocabulary stays dead.** There is no separate channel
-   registry, no `slack_bot`/`slack_personal` split, and no extension `kind`
-   wire string. `crates/app/ironclaw_architecture_tests/tests/reborn_retired_taxonomy.rs`
-   pins that vocabulary at zero occurrences across Reborn `.rs`, frontend
-   `.ts`/`.js`, and `.toml` sources — if a change trips it, a deleted model is
-   being reintroduced, not a style rule.
 
 **The four-responsibility lookup** (where does this code go?):
 
 | Concern | Home |
 |---|---|
-| Surface/adapter *vocabulary*: `ChannelIngress`, `ChannelReply`, `ChannelDelivery`, `ToolAdapter`, `CapabilitySurfaceKind`, the exported conformance suite | `crates/contracts/ironclaw_extension_contracts` — outside this family, so every layer shares one vocabulary |
+| Surface/adapter *vocabulary*: `ChannelIngress`, `ChannelDelivery`, the `ReplySink` reply seam and its `ReplyDocument` vocabulary (`reply.rs`), `ToolAdapter`, `CapabilitySurfaceKind`, the exported conformance suite | `crates/contracts/ironclaw_extension_contracts` — outside this family, so every layer shares one vocabulary |
 | Manifest schema + durable installation/membership/credential-binding/definition records | `ironclaw_extension_registry` |
 | Generic hosting: lifecycle authority, loaders, activation, the vendor-blind ingress verifier, egress, hosted-MCP registration | `ironclaw_extension_host` |
 | Product face: catalog UX, lifecycle commands/capabilities, credential views, the extension hub | `ironclaw_extension_manager` |
@@ -67,9 +47,9 @@ This is the most misunderstood area of the codebase. The model, in five rules:
 | [`ironclaw_extension_host`](./ironclaw_extension_host) | The generic host: lifecycle writer + active snapshot, loaders (native/WASM/MCP), activation/removal transactions, the manifest-recipe ingress verifier, egress transports, channel identity/pairing/config service cores, hosted-MCP registration pipeline | you change how *any* extension is installed, verified, bound, activated, or delivered — never for one vendor |
 | [`ironclaw_extension_manager`](./ironclaw_extension_manager) | The product face: lifecycle commands/capabilities, the lifecycle product service, admin/operator capability handlers, credential views, the extension hub | you change what a user or operator sees or does to manage extensions |
 | [`ironclaw_extension_support`](./ironclaw_extension_support) | Shared support for the bundled packages: the `PACKAGES` inventory and the native tool *executors* (gsuite, web-access, coding, skills) — not itself a package | you add native, non-WASM tool logic for a data-only package |
-| [`packages/slack`](./packages/slack) (`ironclaw_slack_extension`) | Protocol-only Slack channel capabilities: complete webhook ingress, message replies, and target-resolved delivery | Slack-shaped bytes only |
+| [`packages/slack`](./packages/slack) (`ironclaw_slack_extension`) | Protocol-only Slack channel capabilities: complete webhook ingress, replies streamed through the native Agent surface (`[channel.reply] transport = "stream"`), and target-resolved message delivery | Slack-shaped bytes only |
 | [`packages/telegram`](./packages/telegram) (`ironclaw_telegram_extension`) | Telegram Bot API channel capabilities plus the linked-account MTProto device flow and 15 personal-account tools | Telegram-shaped bytes and linked-account provider behavior only |
-| [`packages/web-app`](./packages/web-app) (`ironclaw_web_app_extension`) | Delivery-only browser-push translator; authenticated-session ingress and stream replies are host-owned | Web Push-shaped bytes only |
+| [`packages/web-app`](./packages/web-app) (`ironclaw_web_app_extension`) | Delivery-only browser-push translator; authenticated-session ingress is host-owned (the one required absence), and its `stream` reply sink is the product projection sink composition attaches to the binding's `surfaces.reply` slot | Web Push-shaped bytes only |
 | [`packages/memory-native`](./packages/memory-native) (`ironclaw_memory_native`) | The default `[memory]` provider: filesystem-backed `MemoryService` implementation | the bundled memory backend's behavior |
 | [`packages/mem0`](./packages/mem0) (`ironclaw_memory_mem0`) | The alternative `[memory]` provider over an external mem0 REST service | the mem0 mapping or its hardened transport |
 
@@ -111,7 +91,7 @@ Editing `wasm-src/` without rebuilding and re-recording fails CI.
 | `github/` | `github` | 49 tools | `github` | wasm | data-only |
 | `gmail/` | `gmail` | 6 tools | `google` | first_party | data-only (executor: `extension_support::gsuite`) |
 | `google-calendar/` | `google-calendar` | 9 tools | `google` | first_party | data-only (executor: `extension_support::gsuite`) |
-| `google-docs/` | `google-docs` | 11 tools | `google` | wasm | data-only |
+| `google-docs/` | `google-docs` | 15 tools | `google` | wasm | data-only |
 | `google-drive/` | `google-drive` | 12 tools | `google` | wasm | data-only |
 | `google-sheets/` | `google-sheets` | 11 tools | `google` | wasm | data-only |
 | `google-slides/` | `google-slides` | 14 tools | `google` | wasm | data-only |
@@ -119,9 +99,9 @@ Editing `wasm-src/` without rebuilding and re-recording fails CI.
 | `memory-native/` | `ironclaw.memory` | 5 memory tools + `[memory]` provider | — | first_party | crate `ironclaw_memory_native` |
 | `nearai-mcp/` | `nearai` | `[mcp]` hosted server + 1 pinned tool | `nearai` (api_key) | mcp | data-only |
 | `notion-mcp/` | `notion` | `[mcp]` hosted server (tools discovered) | `notion` | mcp | data-only |
-| `slack/` | `slack` | 16 tools (all 16 core standard messaging ops) + channel (`[channel.ingress]` webhook, message `[channel.reply]`, message `[channel.delivery]`) | `slack` | wasm (tools) + first-party channel capabilities | crate `ironclaw_slack_extension` + `wasm/` |
+| `slack/` | `slack` | 16 tools (all 16 core standard messaging ops) + channel (`[channel.ingress]` webhook, stream `[channel.reply]`, message `[channel.delivery]`) | `slack` | wasm (tools) + first-party channel capabilities | crate `ironclaw_slack_extension` + `wasm/` |
 | `telegram/` | `telegram` | 15 linked-account tools + channel (`[channel.ingress]` webhook, message `[channel.reply]`, message `[channel.delivery]`; device-link requirement on tools, deployment credentials via `[admin_configuration]`) | `telegram` (device_link) | first_party | crate `ironclaw_telegram_extension` |
-| `web-app/` | `web-app` | channel only (host-owned `authenticated_session` ingress + host-owned stream reply + push `[channel.delivery]`; package binds delivery only, VAPID auto-seeded under `[admin_configuration]`) | — | first_party | crate `ironclaw_web_app_extension` |
+| `web-app/` | `web-app` | channel only (host-owned `authenticated_session` ingress + stream `[channel.reply]` whose sink composition binds — the product projection sink — + push `[channel.delivery]`; the package binds delivery only, VAPID auto-seeded under `[admin_configuration]`) | — | first_party | crate `ironclaw_web_app_extension` |
 | `web-access/` | `web-access` | 2 tools | — | first_party | data-only (executor: `extension_support::web_access`) |
 
 Data-only packages ship through the `PACKAGES` inventory in

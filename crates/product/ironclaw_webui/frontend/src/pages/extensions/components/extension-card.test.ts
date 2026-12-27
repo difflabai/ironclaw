@@ -1,4 +1,3 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "vitest";
@@ -12,6 +11,7 @@ import {
   hasChannelSurface,
   primaryAuthAccount,
   authAccountNeedsReconnect,
+  authAccountNeedsScopeUpdate,
   authAccountReasonLabelKey,
 } from "../lib/extensions-schema";
 import { extensionLifecycleState, primaryExtensionAction } from "../lib/extension-actions";
@@ -80,7 +80,7 @@ function extensionCardSourceForTest() {
  *     with no drift risk
  *   - primaryExtensionAction — the REAL export of extension-actions
  */
-function makeContext() {
+function makeContext(): vm.Context {
   // Minimal React stub — useState returns [initial, noop]; refs and effects are ignored.
   const React = {
     useState: (initial) => [initial, () => {}],
@@ -111,6 +111,7 @@ function makeContext() {
     hasChannelSurface,
     primaryAuthAccount,
     authAccountNeedsReconnect,
+  authAccountNeedsScopeUpdate,
     authAccountReasonLabelKey,
     RUNTIME_LABELS,
     STATE_TONES,

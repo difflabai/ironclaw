@@ -14,9 +14,10 @@ use ironclaw_threads::{
     LoadContextWindowRequest, MessageContent, MessageKind, MessageStatus,
     ProviderToolCallReferenceEnvelope, PutToolResultRecordRequest, ReadToolResultRecordRequest,
     RedactMessageRequest, ReplayAcceptedInboundMessageRequest, SessionThreadError,
-    SessionThreadService, SummaryKind, SummaryModelContextPolicy,
+    SessionThreadService, SummaryContextMode, SummaryKind, SummaryModelContextPolicy,
     TOOL_RESULT_RECORD_READ_MAX_BYTES, ThreadHistoryRequest, ThreadMessageId,
-    ThreadMessageRangeRequest, ThreadScope, ToolResultReferenceEnvelope, ToolResultSafeSummary,
+    ThreadMessageRangeRequest, ThreadScope, ToolResultRecordRead, ToolResultRecordReadError,
+    ToolResultRecordSelection, ToolResultReferenceEnvelope, ToolResultSafeSummary,
     UpdateAssistantDraftRequest, UpdateToolResultRecordRequest, UpdateToolResultReferenceRequest,
 };
 
@@ -161,6 +162,7 @@ async fn append_tool_result_reference_is_finalized_and_idempotent_per_run_result
 
     let first = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -173,6 +175,7 @@ async fn append_tool_result_reference_is_finalized_and_idempotent_per_run_result
         .unwrap();
     let duplicate = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -236,13 +239,134 @@ async fn tool_result_records_are_scope_bound_idempotent_and_bounded() {
             result_ref: result_ref.clone(),
             offset: 5,
             max_bytes: 7,
+            selection: ToolResultRecordSelection::Bytes,
         })
         .await
         .expect("read succeeds")
         .expect("stored result exists");
+    let ToolResultRecordRead::Bytes(chunk) = chunk else {
+        panic!("byte selection must return a byte chunk");
+    };
     assert_eq!(chunk.content, content[5..12]);
     assert_eq!(chunk.total_bytes, content.len() as u64);
     assert_eq!(chunk.next_offset, Some(12));
+
+    let json_ref = "result:json-selected".to_string();
+    let json_content = serde_json::to_vec(&serde_json::json!({
+        "a/b~c": {"marker": "escaped-key"},
+        "items": [{"id": 0}, {"id": 1}],
+        "message": "selected-json",
+    }))
+    .expect("JSON result serializes");
+    service
+        .put_tool_result_record(PutToolResultRecordRequest {
+            scope: owner_scope.clone(),
+            thread_id: thread.thread_id.clone(),
+            result_ref: json_ref.clone(),
+            content: json_content.clone(),
+        })
+        .await
+        .expect("JSON result stores");
+    let selected = service
+        .read_tool_result_record(ReadToolResultRecordRequest {
+            scope: owner_scope.clone(),
+            thread_id: thread.thread_id.clone(),
+            result_ref: json_ref.clone(),
+            offset: 0,
+            max_bytes: 1024,
+            selection: ToolResultRecordSelection::Json {
+                pointer: "/a~1b~0c".to_string(),
+                limit: None,
+            },
+        })
+        .await
+        .expect("JSON selection succeeds")
+        .expect("JSON result exists");
+    let ToolResultRecordRead::Json(page) = selected else {
+        panic!("JSON selection must return a structured page");
+    };
+    let page = page.to_value().expect("JSON page serializes");
+    assert_eq!(page["result_ref"], json_ref);
+    assert_eq!(page["json_pointer"], "/a~1b~0c");
+    assert_eq!(page["node_type"], "object");
+    assert_eq!(page["content"]["marker"], "escaped-key");
+    assert!(page["content"].is_object());
+    assert_eq!(page["total_bytes"], json_content.len());
+    assert!(page["next_offset"].is_null());
+
+    let array_page = service
+        .read_tool_result_record(ReadToolResultRecordRequest {
+            scope: owner_scope.clone(),
+            thread_id: thread.thread_id.clone(),
+            result_ref: json_ref.clone(),
+            offset: 0,
+            max_bytes: 1024,
+            selection: ToolResultRecordSelection::Json {
+                pointer: "/items".to_string(),
+                limit: Some(1),
+            },
+        })
+        .await
+        .expect("JSON array page succeeds")
+        .expect("JSON result exists");
+    let ToolResultRecordRead::Json(array_page) = array_page else {
+        panic!("JSON selection must return a structured page");
+    };
+    let array_page = array_page.to_value().expect("JSON page serializes");
+    assert_eq!(array_page["content"], serde_json::json!([{"id": 0}]));
+    assert_eq!(array_page["next_offset"], 1);
+    assert_eq!(
+        array_page["next"],
+        serde_json::json!({
+            "result_ref": json_ref,
+            "json_pointer": "/items",
+            "offset": 1,
+            "max_bytes": 1024,
+            "limit": 1,
+        })
+    );
+
+    let missing = service
+        .read_tool_result_record(ReadToolResultRecordRequest {
+            scope: owner_scope.clone(),
+            thread_id: thread.thread_id.clone(),
+            result_ref: json_ref.clone(),
+            offset: 0,
+            max_bytes: 1024,
+            selection: ToolResultRecordSelection::Json {
+                pointer: "/missing".to_string(),
+                limit: None,
+            },
+        })
+        .await
+        .expect_err("missing JSON pointer must be typed");
+    assert!(matches!(
+        missing,
+        SessionThreadError::ToolResultRecordRead(
+            ToolResultRecordReadError::JsonPointerNotFound { .. }
+        )
+    ));
+
+    let malformed = service
+        .read_tool_result_record(ReadToolResultRecordRequest {
+            scope: owner_scope.clone(),
+            thread_id: thread.thread_id.clone(),
+            result_ref: result_ref.clone(),
+            offset: 0,
+            max_bytes: 1024,
+            selection: ToolResultRecordSelection::Json {
+                pointer: "".to_string(),
+                limit: None,
+            },
+        })
+        .await
+        .expect_err("malformed JSON must be typed separately");
+    assert!(matches!(
+        malformed,
+        SessionThreadError::ToolResultRecordRead(
+            ToolResultRecordReadError::MalformedStoredJson { .. }
+        )
+    ));
 
     let unicode_ref = "result:unicode-tool-result".to_string();
     service
@@ -261,10 +385,14 @@ async fn tool_result_records_are_scope_bound_idempotent_and_bounded() {
             result_ref: unicode_ref,
             offset: 0,
             max_bytes: 4,
+            selection: ToolResultRecordSelection::Bytes,
         })
         .await
         .expect("unicode read succeeds")
         .expect("unicode record exists");
+    let ToolResultRecordRead::Bytes(unicode_chunk) = unicode_chunk else {
+        panic!("byte selection must return a byte chunk");
+    };
     assert_eq!(std::str::from_utf8(&unicode_chunk.content).unwrap(), "abc");
     assert_eq!(unicode_chunk.next_offset, Some(3));
 
@@ -275,6 +403,7 @@ async fn tool_result_records_are_scope_bound_idempotent_and_bounded() {
             result_ref: result_ref.clone(),
             offset: 0,
             max_bytes: 8,
+            selection: ToolResultRecordSelection::Bytes,
         })
         .await
         .expect_err("wrong scope must not read a result record");
@@ -308,10 +437,14 @@ async fn tool_result_records_are_scope_bound_idempotent_and_bounded() {
             result_ref: result_ref.clone(),
             offset: 0,
             max_bytes: 128,
+            selection: ToolResultRecordSelection::Bytes,
         })
         .await
         .expect("updated read succeeds")
         .expect("updated record exists");
+    let ToolResultRecordRead::Bytes(updated_chunk) = updated_chunk else {
+        panic!("byte selection must return a byte chunk");
+    };
     assert_eq!(updated_chunk.content, updated);
 
     service
@@ -330,6 +463,7 @@ async fn tool_result_records_are_scope_bound_idempotent_and_bounded() {
                 result_ref: "result:durable-tool-result".to_string(),
                 offset: 0,
                 max_bytes: 8,
+                selection: ToolResultRecordSelection::Bytes,
             })
             .await
             .expect("missing result remains non-enumerating")
@@ -388,10 +522,14 @@ async fn concurrent_duplicate_tool_result_writes_converge_without_conflict() {
             result_ref,
             offset: 0,
             max_bytes: 128,
+            selection: ToolResultRecordSelection::Bytes,
         })
         .await
         .expect("read succeeds")
         .expect("stored result exists");
+    let ToolResultRecordRead::Bytes(chunk) = chunk else {
+        panic!("byte selection must return a byte chunk");
+    };
     assert_eq!(
         chunk.content, content,
         "concurrent duplicate writes must not lose or corrupt the result"
@@ -455,10 +593,14 @@ async fn tool_result_record_validation_enforces_write_and_read_boundaries() {
             result_ref: result_ref.clone(),
             offset: 0,
             max_bytes: 4,
+            selection: ToolResultRecordSelection::Bytes,
         })
         .await
         .expect("minimum read size is accepted")
         .expect("stored record exists");
+    let ToolResultRecordRead::Bytes(min_read) = min_read else {
+        panic!("byte selection must return a byte chunk");
+    };
     assert_eq!(min_read.content, vec![b'x'; 4]);
 
     let max_read = service
@@ -468,10 +610,14 @@ async fn tool_result_record_validation_enforces_write_and_read_boundaries() {
             result_ref: result_ref.clone(),
             offset: 0,
             max_bytes: TOOL_RESULT_RECORD_READ_MAX_BYTES,
+            selection: ToolResultRecordSelection::Bytes,
         })
         .await
         .expect("maximum read size is accepted")
         .expect("stored record exists");
+    let ToolResultRecordRead::Bytes(max_read) = max_read else {
+        panic!("byte selection must return a byte chunk");
+    };
     assert_eq!(max_read.content.len(), TOOL_RESULT_RECORD_READ_MAX_BYTES);
 
     for max_bytes in [3, TOOL_RESULT_RECORD_READ_MAX_BYTES + 1] {
@@ -482,6 +628,7 @@ async fn tool_result_record_validation_enforces_write_and_read_boundaries() {
                 result_ref: result_ref.clone(),
                 offset: 0,
                 max_bytes,
+                selection: ToolResultRecordSelection::Bytes,
             })
             .await
             .expect_err("out-of-range read sizes are rejected");
@@ -495,6 +642,7 @@ async fn tool_result_record_validation_enforces_write_and_read_boundaries() {
             result_ref: "not-a-result-ref".into(),
             offset: 0,
             max_bytes: 4,
+            selection: ToolResultRecordSelection::Bytes,
         })
         .await
         .expect_err("invalid result refs are rejected before reads");
@@ -633,6 +781,7 @@ async fn append_capability_display_preview_is_history_visible_and_model_hidden()
             summary_kind: SummaryKind::Compaction,
             content: MessageContent::text("run a tool summarized"),
             model_context_policy: Some(SummaryModelContextPolicy::ReplaceRangeWhenSelected),
+            context_mode: None,
         })
         .await
         .unwrap();
@@ -679,6 +828,7 @@ async fn duplicate_tool_result_reference_accepts_matching_provider_metadata() {
 
     let first = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -692,6 +842,7 @@ async fn duplicate_tool_result_reference_accepts_matching_provider_metadata() {
 
     let duplicate = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope,
             thread_id: thread.thread_id,
             turn_run_id: "run-1".into(),
@@ -734,6 +885,7 @@ async fn append_tool_result_reference_accepts_multiline_provider_arguments() {
 
     let record = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope,
             thread_id: thread.thread_id,
             turn_run_id: "run-1".into(),
@@ -765,6 +917,7 @@ async fn append_tool_result_reference_backfills_provider_metadata_on_idempotent_
 
     let first = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -777,6 +930,7 @@ async fn append_tool_result_reference_backfills_provider_metadata_on_idempotent_
         .unwrap();
     let duplicate = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -833,6 +987,7 @@ async fn append_tool_result_reference_rejects_conflicting_provider_metadata_on_r
 
     service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -850,6 +1005,7 @@ async fn append_tool_result_reference_rejects_conflicting_provider_metadata_on_r
 
     let error = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope,
             thread_id: thread.thread_id,
             turn_run_id: "run-1".into(),
@@ -884,6 +1040,7 @@ async fn append_tool_result_reference_keeps_distinct_provider_calls_with_the_sam
 
     let first = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -896,6 +1053,7 @@ async fn append_tool_result_reference_keeps_distinct_provider_calls_with_the_sam
         .unwrap();
     let duplicate = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -908,6 +1066,7 @@ async fn append_tool_result_reference_keeps_distinct_provider_calls_with_the_sam
         .unwrap();
     let second = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -1891,6 +2050,7 @@ async fn summaries_are_range_artifacts_and_policy_filtered_context_replacements(
             summary_kind: SummaryKind::Compaction,
             content: MessageContent::text("one and two summarized"),
             model_context_policy: Some(SummaryModelContextPolicy::ReplaceRangeWhenSelected),
+            context_mode: None,
         })
         .await
         .unwrap();
@@ -1968,6 +2128,7 @@ async fn summary_covering_redacted_message_is_not_loaded_into_model_context() {
             summary_kind: SummaryKind::Compaction,
             content: MessageContent::text("summary mentions secret token"),
             model_context_policy: Some(SummaryModelContextPolicy::ReplaceRangeWhenSelected),
+            context_mode: None,
         })
         .await
         .unwrap();
@@ -2025,6 +2186,7 @@ async fn redaction_removes_tool_result_provider_metadata() {
         .unwrap();
     let tool_result = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -2085,6 +2247,7 @@ async fn redaction_removes_tool_result_provider_metadata() {
                 result_ref: "result:redacted-tool".to_string(),
                 offset: 0,
                 max_bytes: 128,
+                selection: ToolResultRecordSelection::Bytes,
             })
             .await
             .expect("redaction keeps the thread readable")
@@ -2154,6 +2317,7 @@ async fn redacting_a_capability_display_preview_keeps_the_raw_tool_result() {
                 result_ref,
                 offset: 0,
                 max_bytes: 128,
+                selection: ToolResultRecordSelection::Bytes,
             })
             .await
             .unwrap()
@@ -2179,6 +2343,7 @@ async fn thread_message_serialization_omits_provider_replay_metadata() {
 
     let tool_result = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope,
             thread_id: thread.thread_id,
             turn_run_id: "run-1".into(),
@@ -2224,6 +2389,7 @@ async fn exact_context_message_lookup_preserves_provider_metadata_while_history_
 
     let tool_result = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -2313,6 +2479,7 @@ async fn append_tool_result_reference_persists_model_observation_in_envelope() {
 
     let tool_result = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -2347,6 +2514,7 @@ async fn append_tool_result_reference_persists_model_observation_in_envelope() {
 
     let unsafe_record = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -2368,6 +2536,7 @@ async fn append_tool_result_reference_persists_model_observation_in_envelope() {
 
     let unsafe_preview_record = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope,
             thread_id: thread.thread_id,
             turn_run_id: "run-2".into(),
@@ -2427,6 +2596,7 @@ async fn tool_result_preview_with_secretary_survives_model_context_replay() {
     let preview = "Report by the Secretary of the Treasury";
     let tool_result = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -2524,6 +2694,7 @@ async fn append_tool_result_reference_retains_full_size_result_preview() {
 
     let tool_result = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope,
             thread_id: thread.thread_id,
             turn_run_id: "run-1".into(),
@@ -2586,6 +2757,7 @@ async fn append_tool_result_reference_backfills_and_preserves_first_model_observ
 
     service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -2598,6 +2770,7 @@ async fn append_tool_result_reference_backfills_and_preserves_first_model_observ
         .unwrap();
     let backfilled = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -2614,6 +2787,7 @@ async fn append_tool_result_reference_backfills_and_preserves_first_model_observ
 
     service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -2627,6 +2801,7 @@ async fn append_tool_result_reference_backfills_and_preserves_first_model_observ
 
     let without_observation_retry = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope: scope.clone(),
             thread_id: thread.thread_id.clone(),
             turn_run_id: "run-1".into(),
@@ -2648,6 +2823,7 @@ async fn append_tool_result_reference_backfills_and_preserves_first_model_observ
 
     let conflict = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope,
             thread_id: thread.thread_id,
             turn_run_id: "run-1".into(),
@@ -2687,6 +2863,7 @@ async fn append_tool_result_reference_drops_oversized_model_observation() {
 
     let record = service
         .append_tool_result_reference(AppendToolResultReferenceRequest {
+            intrinsic_outcome: None,
             scope,
             thread_id: thread.thread_id,
             turn_run_id: "run-1".into(),
@@ -2749,6 +2926,7 @@ async fn summary_covering_draft_message_is_not_loaded_into_model_context() {
             summary_kind: SummaryKind::Compaction,
             content: MessageContent::text("summary leaks draft secret"),
             model_context_policy: Some(SummaryModelContextPolicy::ReplaceRangeWhenSelected),
+            context_mode: None,
         })
         .await
         .unwrap();
@@ -2842,6 +3020,7 @@ async fn summary_spanning_interior_rejected_busy_is_applied() {
             summary_kind: SummaryKind::Compaction,
             content: MessageContent::text("first and third summarized"),
             model_context_policy: Some(SummaryModelContextPolicy::ReplaceRangeWhenSelected),
+            context_mode: None,
         })
         .await
         .unwrap();
@@ -2928,6 +3107,7 @@ async fn summary_spanning_interior_draft_is_not_applied() {
             summary_kind: SummaryKind::Compaction,
             content: MessageContent::text("should not appear"),
             model_context_policy: Some(SummaryModelContextPolicy::ReplaceRangeWhenSelected),
+            context_mode: None,
         })
         .await
         .unwrap();
@@ -3438,6 +3618,26 @@ async fn overlapping_replacement_summaries_are_rejected() {
             .await
             .unwrap();
     }
+    let non_prefix_barrier = service
+        .create_summary_artifact(CreateSummaryArtifactRequest {
+            scope: scope("a"),
+            thread_id: thread.thread_id.clone(),
+            start_sequence: 2,
+            end_sequence: 3,
+            summary_kind: SummaryKind::Compaction,
+            content: MessageContent::text("invalid non-prefix barrier"),
+            model_context_policy: Some(SummaryModelContextPolicy::ReplaceRangeWhenSelected),
+            context_mode: Some(SummaryContextMode::CumulativeBarrier),
+        })
+        .await;
+    assert!(matches!(
+        non_prefix_barrier,
+        Err(SessionThreadError::InvalidSummaryRange {
+            start_sequence: 2,
+            end_sequence: 3
+        })
+    ));
+
     service
         .create_summary_artifact(CreateSummaryArtifactRequest {
             scope: scope("a"),
@@ -3447,6 +3647,7 @@ async fn overlapping_replacement_summaries_are_rejected() {
             summary_kind: SummaryKind::Compaction,
             content: MessageContent::text("one and two summarized"),
             model_context_policy: Some(SummaryModelContextPolicy::ReplaceRangeWhenSelected),
+            context_mode: None,
         })
         .await
         .unwrap();
@@ -3460,6 +3661,7 @@ async fn overlapping_replacement_summaries_are_rejected() {
             summary_kind: SummaryKind::Compaction,
             content: MessageContent::text("two and three summarized"),
             model_context_policy: Some(SummaryModelContextPolicy::ReplaceRangeWhenSelected),
+            context_mode: None,
         })
         .await;
 
@@ -3503,6 +3705,7 @@ async fn exact_compaction_replacement_summary_replay_is_idempotent() {
             summary_kind: SummaryKind::Compaction,
             content: MessageContent::text("one and two summarized"),
             model_context_policy: Some(SummaryModelContextPolicy::ReplaceRangeWhenSelected),
+            context_mode: None,
         })
         .await
         .unwrap();
@@ -3515,6 +3718,7 @@ async fn exact_compaction_replacement_summary_replay_is_idempotent() {
             summary_kind: SummaryKind::Compaction,
             content: MessageContent::text("one and two summarized"),
             model_context_policy: Some(SummaryModelContextPolicy::ReplaceRangeWhenSelected),
+            context_mode: None,
         })
         .await
         .unwrap();
@@ -3529,6 +3733,7 @@ async fn exact_compaction_replacement_summary_replay_is_idempotent() {
             summary_kind: SummaryKind::Compaction,
             content: MessageContent::text("different summary"),
             model_context_policy: Some(SummaryModelContextPolicy::ReplaceRangeWhenSelected),
+            context_mode: None,
         })
         .await;
     assert!(matches!(
@@ -3584,6 +3789,7 @@ async fn policy_none_overlapping_summaries_are_allowed() {
             summary_kind: SummaryKind::Compaction,
             content: MessageContent::text("one and two summarized"),
             model_context_policy: None,
+            context_mode: None,
         })
         .await
         .unwrap();
@@ -3596,6 +3802,7 @@ async fn policy_none_overlapping_summaries_are_allowed() {
             summary_kind: SummaryKind::Compaction,
             content: MessageContent::text("two and three summarized"),
             model_context_policy: None,
+            context_mode: None,
         })
         .await
         .unwrap();
@@ -3669,6 +3876,7 @@ async fn summary_replacement_still_applies_when_range_starts_with_redacted_messa
             summary_kind: SummaryKind::Compaction,
             content: MessageContent::text("redacted range summary"),
             model_context_policy: Some(SummaryModelContextPolicy::ReplaceRangeWhenSelected),
+            context_mode: None,
         })
         .await
         .unwrap();
@@ -4377,4 +4585,337 @@ async fn accept_inbound_message_rejects_oversized_extracted_text() {
         .await
         .unwrap();
     assert!(history.messages.is_empty());
+}
+
+/// Taxonomy baseline for unbound turns: a thread whose scope carries NO
+/// `owner_user_id` (the shape the prepared-context accept door mints) is structurally
+/// invisible to owner-scoped listings — the listing filter is exact-tuple
+/// scope equality, and the owner axis differs. The reverse holds too: an
+/// ownerless-scope enumeration never surfaces a user's own threads.
+#[tokio::test]
+async fn list_threads_for_scope_excludes_ownerless_threads_from_owner_scoped_listings() {
+    let service = InMemorySessionThreadService::default();
+    let owned_scope = scope("taxonomy");
+    let ownerless_scope = ThreadScope {
+        owner_user_id: None,
+        ..owned_scope.clone()
+    };
+
+    service
+        .ensure_thread(EnsureThreadRequest {
+            scope: owned_scope.clone(),
+            thread_id: Some(ThreadId::new("t-owned-001").unwrap()),
+            created_by_actor_id: "actor-taxonomy".into(),
+            title: Some("owned".into()),
+            metadata_json: None,
+        })
+        .await
+        .unwrap();
+    service
+        .ensure_thread(EnsureThreadRequest {
+            scope: ownerless_scope.clone(),
+            thread_id: Some(ThreadId::new("t-ownerless-001").unwrap()),
+            created_by_actor_id: "actor-taxonomy".into(),
+            title: Some("ownerless".into()),
+            metadata_json: None,
+        })
+        .await
+        .unwrap();
+
+    let owner_view = service
+        .list_threads_for_scope(ListThreadsForScopeRequest {
+            scope: owned_scope,
+            limit: None,
+            cursor: None,
+        })
+        .await
+        .unwrap();
+    let owner_ids: Vec<&str> = owner_view
+        .threads
+        .iter()
+        .map(|record| record.thread_id.as_str())
+        .collect();
+    assert_eq!(
+        owner_ids,
+        ["t-owned-001"],
+        "an owner-scoped listing must never surface ownerless threads"
+    );
+
+    let ownerless_view = service
+        .list_threads_for_scope(ListThreadsForScopeRequest {
+            scope: ownerless_scope,
+            limit: None,
+            cursor: None,
+        })
+        .await
+        .unwrap();
+    let ownerless_ids: Vec<&str> = ownerless_view
+        .threads
+        .iter()
+        .map(|record| record.thread_id.as_str())
+        .collect();
+    assert_eq!(
+        ownerless_ids,
+        ["t-ownerless-001"],
+        "an ownerless-scope enumeration must never surface owner-scoped threads"
+    );
+}
+
+/// Prepared-context threads are working state, not conversations: the accept
+/// door stamps every minted thread and listings exclude the stamp EVEN when
+/// the request scope matches exactly (the ownerless pin above only covers the
+/// scope-tuple mismatch); an ordinary conversation thread in the same scope
+/// stays listed. (Pre-marker legacy rows exist only on the filesystem
+/// backend, whose one-time backfill is pinned in its own contract suite.)
+#[tokio::test]
+async fn list_threads_for_scope_excludes_prepared_context_threads_even_when_scope_matches() {
+    let service = InMemorySessionThreadService::default();
+    let request = prepared_request("hidden-list", "hidden-list-key-1");
+    let listing_scope = request.scope.clone();
+    service
+        .accept_prepared_context(request)
+        .await
+        .expect("prepared-context accept succeeds");
+    service
+        .ensure_thread(EnsureThreadRequest {
+            scope: listing_scope.clone(),
+            thread_id: Some(ThreadId::new("t-visible-001").unwrap()),
+            created_by_actor_id: "actor-hidden-list".into(),
+            title: Some("visible".into()),
+            metadata_json: None,
+        })
+        .await
+        .unwrap();
+    let view = service
+        .list_threads_for_scope(ListThreadsForScopeRequest {
+            scope: listing_scope,
+            limit: None,
+            cursor: None,
+        })
+        .await
+        .unwrap();
+    let ids: Vec<&str> = view
+        .threads
+        .iter()
+        .map(|record| record.thread_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        ["t-visible-001"],
+        "prepared-context threads must never surface in listings"
+    );
+}
+
+/// Replaying against an EXISTING prepared thread is guarded on both axes:
+/// the same explicit thread id with a different idempotency key is a key
+/// mismatch, and the same key from a different actor is an actor mismatch —
+/// a prepared thread can never be silently rebound.
+#[tokio::test]
+async fn prepared_replay_rejects_key_and_actor_mismatches_through_the_service() {
+    let service = InMemorySessionThreadService::default();
+    let mut request = prepared_request("replay-guard", "replay-guard-key-1");
+    request.thread_id = ThreadId::new("unbound-replay-guard-1").unwrap();
+    service
+        .accept_prepared_context(request.clone())
+        .await
+        .expect("first accept");
+
+    let mut wrong_key = request.clone();
+    wrong_key.idempotency_key = "replay-guard-key-2".to_string();
+    assert!(matches!(
+        service.accept_prepared_context(wrong_key).await,
+        Err(ironclaw_threads::SessionThreadError::PreparedContextKeyMismatch { .. })
+    ));
+
+    let mut wrong_actor = request;
+    wrong_actor.actor_id = "user-someone-else".to_string();
+    assert!(matches!(
+        service.accept_prepared_context(wrong_actor).await,
+        Err(ironclaw_threads::SessionThreadError::IdempotentReplayActorMismatch { .. })
+    ));
+}
+
+/// Deleting a prepared thread deletes its journaled record with it: the same
+/// accept re-run afterwards mints a FRESH thread instead of replaying the
+/// deleted one (an orphaned record would resurrect a thread whose rows are
+/// gone).
+#[tokio::test]
+async fn deleting_a_prepared_thread_deletes_its_replay_record() {
+    let service = InMemorySessionThreadService::default();
+    let request = prepared_request("delete-replay", "delete-replay-key-1");
+    let first = service
+        .accept_prepared_context(request.clone())
+        .await
+        .expect("first accept");
+    assert!(!first.idempotent_replay);
+    service
+        .delete_thread(&request.scope, &first.thread_id)
+        .await
+        .expect("delete");
+
+    let second = service
+        .accept_prepared_context(request)
+        .await
+        .expect("re-accept after delete");
+    assert!(
+        !second.idempotent_replay,
+        "a deleted prepared thread must re-mint, not replay its deleted record"
+    );
+}
+
+fn prepared_request(label: &str, key: &str) -> ironclaw_threads::PreparedContextRequest {
+    ironclaw_threads::PreparedContextRequest {
+        scope: ThreadScope {
+            owner_user_id: None,
+            ..scope(label)
+        },
+        actor_id: format!("user-{label}"),
+        system_prompt: "You are a background task.".to_string(),
+        messages: vec![ironclaw_llm::agent_message::AgentMessage {
+            role: ironclaw_llm::agent_message::AgentMessageRole::User,
+            content: vec![ironclaw_llm::agent_message::ContentPart::text(
+                "do the thing",
+            )],
+        }],
+        declarations: ironclaw_host_api::prepared_context::PreparedTurnDeclarations {
+            tools: Vec::new(),
+            output: ironclaw_host_api::output::OutputContract::JsonSchema {
+                name: "session_v1".to_string(),
+                schema: serde_json::json!({ "type": "object" }),
+            },
+            limits: ironclaw_host_api::prepared_context::TurnLimits {
+                max_model_calls: Some(4),
+                max_capability_invocations: None,
+                max_wall_clock_seconds: None,
+            },
+            require_no_approval: false,
+        },
+        idempotency_key: key.to_string(),
+        thread_id: ThreadId::new(format!("unbound-{key}")).expect("thread id"),
+        title: None,
+        metadata_json: None,
+    }
+}
+
+/// The prepared-context accept door mints an unbound (ownerless) thread, seeds the
+/// caller's context as ordinary transcript rows in order, journals the
+/// declarations beside them, and pins the LAST seeded row as the accepted
+/// message ref.
+#[tokio::test]
+async fn accept_prepared_context_mints_seeds_and_journals() {
+    let service = InMemorySessionThreadService::default();
+    let request = prepared_request("unbound", "unbound-key-1");
+
+    let accepted = service
+        .accept_prepared_context(request.clone())
+        .await
+        .expect("prepared-context accept succeeds");
+    assert!(!accepted.idempotent_replay);
+
+    let history = service
+        .list_thread_history(ThreadHistoryRequest {
+            scope: request.scope.clone(),
+            thread_id: accepted.thread_id.clone(),
+        })
+        .await
+        .expect("seeded thread history");
+    assert_eq!(
+        history.thread.scope.owner_user_id, None,
+        "thread is ownerless"
+    );
+    assert_eq!(history.messages.len(), 2);
+    assert_eq!(history.messages[0].kind, MessageKind::System);
+    assert_eq!(history.messages[0].status, MessageStatus::Finalized);
+    assert_eq!(
+        history.messages[0].content.as_deref(),
+        Some("You are a background task.")
+    );
+    assert_eq!(history.messages[1].kind, MessageKind::User);
+    assert_eq!(history.messages[1].status, MessageStatus::Accepted);
+    assert_eq!(history.messages[1].sequence, 2);
+    assert_eq!(
+        accepted.accepted_message_ref.as_str(),
+        format!("msg:{}", history.messages[1].message_id),
+        "the accepted ref pins the last seeded row"
+    );
+
+    let record = service
+        .read_prepared_context(&request.scope, &accepted.thread_id)
+        .await
+        .expect("declarations read-back")
+        .expect("record present");
+    assert_eq!(record.declarations, request.declarations);
+    assert_eq!(record.seeded_message_count, 2);
+
+    // Seeded rows are model-visible through the same context path every
+    // conversation uses.
+    let window = service
+        .load_context_window(LoadContextWindowRequest {
+            scope: request.scope.clone(),
+            thread_id: accepted.thread_id.clone(),
+            max_messages: 16,
+        })
+        .await
+        .expect("context window over seeded thread");
+    assert_eq!(window.messages.len(), 2);
+    assert_eq!(window.messages[0].kind, MessageKind::System);
+    assert_eq!(window.messages[1].kind, MessageKind::User);
+}
+
+/// Replay discipline: the same request converges on the SAME prepared
+/// context (no orphan threads, no duplicate rows); a different key mints a
+/// separate thread; a non-unbound thread reads back `None` declarations.
+#[tokio::test]
+async fn accept_prepared_context_replays_idempotently_without_orphans() {
+    let service = InMemorySessionThreadService::default();
+    let request = prepared_request("unbound-replay", "unbound-key-replay");
+
+    let first = service
+        .accept_prepared_context(request.clone())
+        .await
+        .expect("first accept");
+    let replay = service
+        .accept_prepared_context(request.clone())
+        .await
+        .expect("replay accept");
+    assert!(replay.idempotent_replay);
+    assert_eq!(replay.thread_id, first.thread_id);
+    assert_eq!(replay.accepted_message_ref, first.accepted_message_ref);
+
+    let history = service
+        .list_thread_history(ThreadHistoryRequest {
+            scope: request.scope.clone(),
+            thread_id: first.thread_id.clone(),
+        })
+        .await
+        .expect("history");
+    assert_eq!(history.messages.len(), 2, "replay must not duplicate rows");
+
+    let mut second = prepared_request("unbound-replay", "unbound-key-other");
+    second.scope = request.scope.clone();
+    let other = service
+        .accept_prepared_context(second)
+        .await
+        .expect("second key accepts");
+    assert_ne!(other.thread_id, first.thread_id);
+
+    // An ordinary conversation thread is not a prepared context.
+    let plain_scope = scope("unbound-replay-plain");
+    let plain = service
+        .ensure_thread(EnsureThreadRequest {
+            scope: plain_scope.clone(),
+            thread_id: Some(ThreadId::new("t-plain-001").unwrap()),
+            created_by_actor_id: "actor".into(),
+            title: None,
+            metadata_json: None,
+        })
+        .await
+        .expect("plain thread");
+    assert!(
+        service
+            .read_prepared_context(&plain_scope, &plain.thread_id)
+            .await
+            .expect("read")
+            .is_none()
+    );
 }

@@ -165,7 +165,56 @@ const WS0_COMPOSITION_SHARE_BP: usize = 658;
 /// eviction + #7373 re-equalization) into the unified-channel branch; the
 /// merged tree is measured, not summed, and the manifest ceiling/observed
 /// move with this record in the same commit.
-const COMPOSITION_ABSOLUTE_SRC_LOC: usize = 41_780;
+/// ✎ Re-measured 2026-08-14 on the unbound-turns surfaces branch (main
+/// merged): the OpenAI-compat prepared-lane behavior lives in
+/// `ironclaw_assistant::UnboundPreparedTurnService`; composition's growth is
+/// the wire-DTO mapping, port adapter, and mount wiring, ratcheted to the
+/// observed count.
+/// ✎ Re-measured 42_086 -> 41_991 on 2026-08-14 (post-merge re-measure, same
+/// day): the changelog, the prior manifest figure, and a live `--print` run
+/// had drifted out of agreement; `bash scripts/ci/check-composition-budget.sh
+/// --print` is the single authoritative re-capture, and this record moves
+/// with `scripts/ci/composition-budget.toml`'s `loc_ceiling`/`loc_observed`
+/// to the same figure in this commit.
+/// ✎ Re-measured 42_142 -> 42_198 on 2026-08-19 after merging main
+/// into fix/7681-private-connect-nudge-with-one-click-link. Main's own growth
+/// (#7712's checkpoint-policy field, #7717's libSQL write-lane fix) had
+/// already consumed the prior ceiling+tolerance window; this branch's own
+/// delta is the #7681 connect-link notice wiring in
+/// `extension_host_assembly.rs` (~11 lines), predating that growth. Measured
+/// on the merged tree with `bash scripts/ci/check-composition-budget.sh
+/// --print`; this record moves with `scripts/ci/composition-budget.toml`'s
+/// `loc_ceiling`/`loc_observed` to the same figure in this commit.
+/// ✎ Re-measured 42_198 -> 42_316 on 2026-08-20 for #7770 phase 1 (memory
+/// curation wired through composition). Two parts: +7 for the
+/// `[memory].curation_interval_turns` input field/setter plus the lines that
+/// hand the runtime's thread service and coordinator to the curation crate's
+/// own dispatcher-factory builder (hook/phase/trust-class assembly stays
+/// there), and +109 for the approach-audit fix that fails startup closed when
+/// the bound memory provider cannot replace the standing document
+/// (`memory_provider_factory::curation_interval_for_binding` and its tests) —
+/// composition is the only layer that sees both the `[memory]` config and the
+/// resolved binding. Measured with `bash scripts/ci/check-composition-budget.sh`;
+/// this record moves with `scripts/ci/composition-budget.toml`'s
+/// `loc_ceiling`/`loc_observed` to the same figure in this commit.
+/// ✎ Re-seeded 42_198 -> 42_371 on 2026-08-24 for #7833 (unattended-safe
+/// suggestion tools). The manifest's `loc_ceiling`/`loc_observed` moved to
+/// 42_371 in the same PR to absorb `unattended_denied_capability_ids()`'s
+/// assembly wiring; this record moves with them to the same figure in this
+/// commit, per the pairing this file's own history keeps. Measured with
+/// `bash scripts/ci/check-composition-budget.sh --print`, not padded.
+/// ✎ Re-measured 42_479 / 42_371 -> 42_732 on 2026-08-26 merging main
+/// (#7833 seed and the subagent background-mode slices) into the #7770
+/// branch (curation wiring, 08-21 entry above). Same pair hazard as 08-21:
+/// the two parents' ceilings cannot be summed or max'd — measured on the
+/// merged tree with `bash scripts/ci/check-composition-budget.sh --print`;
+/// the manifest's `loc_ceiling`/`loc_observed` move to the same figure in
+/// this commit. No new composition code in the merge itself.
+/// ✎ Re-measured 42_732 -> 42_935 on 2026-08-28 after merging current main
+/// into #7875. Main contributes the resource-block observer wiring and #7875
+/// adds the durable auth notification observer wiring. Both lifecycle policies
+/// remain in `ironclaw_assistant`; composition only supplies dependencies.
+const COMPOSITION_ABSOLUTE_SRC_LOC: usize = 42_935;
 
 /// Composition dispatch, from the same `--print` run: "composition dispatch:
 /// 827 Arc<dyn> (governed prod, excl slack/extension_host)".

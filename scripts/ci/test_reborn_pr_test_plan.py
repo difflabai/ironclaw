@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import re
+import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -157,7 +161,9 @@ def metadata() -> dict:
 
 
 def real_owner_metadata() -> dict:
-    """A workspace named after the crates `EMBEDDED_ASSET_OWNERS` routes to.
+    """A workspace named after the crates real routing tables point at:
+    `EMBEDDED_ASSET_OWNERS` and the doc-fact tables
+    (`DOC_FACT_PAGE_TESTS` / `DOC_FACT_PUBLISHED_SWEEP`).
 
     The rest of this file uses `metadata()`'s `alpha`/`beta`/`gamma`, which
     cannot carry the real table: the planner rejects a changed package outside
@@ -205,6 +211,14 @@ def real_owner_metadata() -> dict:
         # paths, so that table is exercised against a real package directory
         # too.
         package("ironclaw", "crates/app/ironclaw_cli/Cargo.toml"),
+        package(
+            "ironclaw_extension_registry",
+            "crates/extensions/ironclaw_extension_registry/Cargo.toml",
+        ),
+        package(
+            "ironclaw_openai_compat",
+            "crates/product/ironclaw_openai_compat/Cargo.toml",
+        ),
     ]
     return {
         "workspace_members": [entry["id"] for entry in packages],
@@ -223,14 +237,24 @@ def real_owner_metadata() -> dict:
 
 class RebornPrTestPlanTests(unittest.TestCase):
     def setUp(self) -> None:
+        planner._sandbox_crate_directory.cache_clear()
         self.original_bucket_packages = planner._bucket_packages
+        self.original_cargo_required_packages = getattr(
+            planner, "_cargo_required_packages", None
+        )
         planner._bucket_packages = lambda packages: (
             [{"name": "selected", "packages": packages}] if packages else []
         )
+        planner._cargo_required_packages = lambda metadata, packages: set()
         self.canonical = ["alpha", "beta", "gamma"]
 
     def tearDown(self) -> None:
         planner._bucket_packages = self.original_bucket_packages
+        if self.original_cargo_required_packages is None:
+            del planner._cargo_required_packages
+        else:
+            planner._cargo_required_packages = self.original_cargo_required_packages
+        planner._sandbox_crate_directory.cache_clear()
 
     def plan(
         self,
@@ -261,12 +285,59 @@ class RebornPrTestPlanTests(unittest.TestCase):
             ],
         )
 
-    def test_merge_queue_is_always_exhaustive(self) -> None:
+    def test_merge_queue_uses_the_combined_diff_and_reverse_dependency_closure(
+        self,
+    ) -> None:
         plan = self.plan("merge_group", ["crates/alpha/src/lib.rs"])
+        self.assertEqual(plan["mode"], "selected")
+        self.assertEqual(plan["changed_packages"], ["alpha"])
+        self.assertEqual(plan["affected_packages"], ["alpha", "beta", "gamma"])
+        self.assertEqual(
+            plan["crate_buckets"],
+            [{"name": "selected", "packages": ["alpha", "beta", "gamma"]}],
+        )
+        self.assertEqual(plan["coverage_mode"], "none")
+
+    def test_merge_queue_global_inputs_escalate_to_the_exhaustive_plan(self) -> None:
+        for path in (
+            "Cargo.toml",
+            "Cargo.lock",
+            "crates/alpha/Cargo.toml",
+            "rust-toolchain.toml",
+            ".config/nextest.toml",
+            ".github/workflows/reborn-tests.yml",
+            ".github/actions/setup-rust/action.yml",
+            "scripts/ci/reborn_pr_test_plan.py",
+        ):
+            with self.subTest(path=path):
+                plan = self.plan("merge_group", [path])
+                self.assertEqual(plan["mode"], "full")
+                self.assertEqual(plan["root_partitions"], [0, 1, 2, 3])
+                self.assertEqual(
+                    plan["integration_lanes"], [0, 1, 2, 3, "groups"]
+                )
+
+    def test_merge_queue_unclassified_path_escalates_but_pr_still_fails(self) -> None:
+        path = "Makefile"
+        plan = self.plan("merge_group", [path])
         self.assertEqual(plan["mode"], "full")
-        self.assertEqual(plan["coverage_mode"], "full")
-        self.assertEqual(plan["root_partitions"], [0, 1, 2, 3])
-        self.assertEqual(plan["integration_lanes"], [0, 1, 2, 3, "groups"])
+        self.assertIn("could not classify", plan["reasons"][0])
+
+        with self.assertRaisesRegex(ValueError, "unclassified pull-request path"):
+            self.plan("pull_request", [path])
+
+    def test_empty_merge_queue_diff_fails_fast(self) -> None:
+        with self.assertRaisesRegex(ValueError, "empty merge-group diff"):
+            self.plan("merge_group", [])
+
+    def test_unmapped_reborn_test_path_preserves_fail_closed_behavior(self) -> None:
+        path = "tests/reborn_unmapped_contract.rs"
+        with self.assertRaisesRegex(ValueError, "unmapped Reborn test path"):
+            self.plan("pull_request", [path])
+
+        merge_group = self.plan("merge_group", [path])
+        self.assertEqual(merge_group["mode"], "full")
+        self.assertEqual(merge_group["root_partitions"], [0, 1, 2, 3])
 
     def test_changed_package_includes_transitive_reverse_dependents(self) -> None:
         plan = self.plan("pull_request", ["crates/alpha/src/lib.rs"])
@@ -303,6 +374,84 @@ class RebornPrTestPlanTests(unittest.TestCase):
         self.assertEqual(plan["affected_packages"], ["alpha"])
         self.assertNotIn("exact_targets", plan["crate_buckets"][0])
 
+    def test_full_package_buckets_partition_cargo_required_packages(self) -> None:
+        with mock.patch.object(
+            planner, "_cargo_required_packages", return_value={"beta"}
+        ):
+            selected = self.plan("pull_request", ["crates/alpha/src/lib.rs"])
+            exhaustive = self.plan("workflow_dispatch", [])
+
+        self.assertEqual(selected["crate_buckets"][0]["cargo_packages"], ["beta"])
+        self.assertEqual(exhaustive["crate_buckets"][0]["cargo_packages"], ["beta"])
+
+    def test_exact_target_bucket_keeps_the_existing_cargo_contract(self) -> None:
+        with mock.patch.object(
+            planner, "_cargo_required_packages", return_value={"alpha"}
+        ):
+            plan = self.plan("pull_request", ["crates/alpha/tests/contract.rs"])
+
+        bucket = plan["crate_buckets"][0]
+        self.assertEqual(
+            bucket["exact_targets"],
+            [{"package": "alpha", "kind": "test", "name": "contract"}],
+        )
+        self.assertNotIn("cargo_packages", bucket)
+
+    def test_manifest_harness_false_requires_whole_package_cargo(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        manifest = root / "Cargo.toml"
+        manifest.write_text(
+            '[[test]]\nname = "custom"\npath = "tests/custom.rs"\nharness = false\n',
+            encoding="utf-8",
+        )
+        package = {
+            "name": "alpha",
+            "manifest_path": str(manifest),
+            "targets": [{"kind": ["test"], "test": True}],
+        }
+
+        self.assertTrue(planner._manifest_requires_cargo(package))
+
+    def test_unknown_test_target_kind_requires_whole_package_cargo(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        manifest = root / "Cargo.toml"
+        manifest.write_text('[package]\nname = "alpha"\n', encoding="utf-8")
+        package = {
+            "name": "alpha",
+            "manifest_path": str(manifest),
+            "targets": [{"kind": ["future-test-kind"], "test": True}],
+        }
+
+        self.assertTrue(planner._manifest_requires_cargo(package))
+
+    def test_ordinary_libtest_package_is_nextest_compatible(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        manifest = root / "Cargo.toml"
+        manifest.write_text(
+            '[[test]]\nname = "ordinary"\npath = "tests/ordinary.rs"\n',
+            encoding="utf-8",
+        )
+        package = {
+            "name": "alpha",
+            "manifest_path": str(manifest),
+            "targets": [{"kind": ["test"], "test": True}],
+        }
+
+        self.assertFalse(planner._manifest_requires_cargo(package))
+
+    def test_malformed_selected_manifest_fails_with_package_context(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        manifest = root / "Cargo.toml"
+        manifest.write_text("[[test]\n", encoding="utf-8")
+        package = {
+            "name": "alpha",
+            "manifest_path": str(manifest),
+            "targets": [],
+        }
+
+        with self.assertRaisesRegex(ValueError, "alpha.*Cargo.toml"):
+            planner._manifest_requires_cargo(package)
+
     def test_high_fanout_package_keeps_consumers_in_bounded_jobs(self) -> None:
         wide = metadata()
         for index in range(5):
@@ -326,12 +475,15 @@ class RebornPrTestPlanTests(unittest.TestCase):
             {"name": package, "packages": [package]} for package in packages
         ]
 
-        plan = planner.build_plan(
-            event="pull_request",
-            changed_paths=["crates/alpha/src/lib.rs"],
-            metadata=wide,
-            canonical_packages=canonical,
-        )
+        with mock.patch.object(
+            planner, "_cargo_required_packages", return_value={"consumer_0"}
+        ):
+            plan = planner.build_plan(
+                event="pull_request",
+                changed_paths=["crates/alpha/src/lib.rs"],
+                metadata=wide,
+                canonical_packages=canonical,
+            )
 
         self.assertEqual(plan["affected_packages"], canonical)
         self.assertEqual(len(plan["crate_buckets"]), 3)
@@ -344,6 +496,42 @@ class RebornPrTestPlanTests(unittest.TestCase):
             canonical,
         )
         self.assertIn("without omitting packages", plan["reasons"][-1])
+        self.assertEqual(
+            [
+                bucket["name"]
+                for bucket in plan["crate_buckets"]
+                if bucket.get("cargo_packages") == ["consumer_0"]
+            ],
+            [
+                next(
+                    bucket["name"]
+                    for bucket in plan["crate_buckets"]
+                    if "consumer_0" in bucket["packages"]
+                )
+            ],
+        )
+
+        with mock.patch.object(
+            planner, "_cargo_required_packages", return_value={"consumer_0"}
+        ):
+            merge_group_plan = planner.build_plan(
+                event="merge_group",
+                changed_paths=["crates/alpha/src/lib.rs"],
+                metadata=wide,
+                canonical_packages=canonical,
+            )
+        self.assertEqual(len(merge_group_plan["crate_buckets"]), len(canonical))
+        self.assertEqual(
+            sorted(
+                package
+                for bucket in merge_group_plan["crate_buckets"]
+                for package in bucket["packages"]
+            ),
+            canonical,
+        )
+        self.assertFalse(
+            any("coalesced" in reason for reason in merge_group_plan["reasons"])
+        )
 
     def test_bounded_jobs_do_not_split_canonical_buckets(self) -> None:
         source = [
@@ -573,6 +761,8 @@ class RebornPrTestPlanTests(unittest.TestCase):
             "crates/kernel/ironclaw_runtime_policy/src/planner.rs",
             "crates/kernel/ironclaw_runtime_policy/src/resolver.rs",
             "crates/lanes/ironclaw_sandbox/tests/user_sandbox_docker_live.rs",
+            "crates/lanes/ironclaw_sandbox/tests/support/user_sandbox_live.rs",
+            "crates/lanes/ironclaw_sandbox/tests/user_sandbox_docker_live/extra.rs",
             "tests/integration/reborn_sandbox_shell_turn.rs",
             "tests/e2e_trace_runtime_policy_serde.rs",
             "tests/fixtures/llm_traces/runtime_policy/hosted_dev_no_shell.json",
@@ -605,6 +795,8 @@ class RebornPrTestPlanTests(unittest.TestCase):
                 "Cargo.toml",
                 "src/lib.rs",
                 "src/sandbox_process/command.rs",
+                "tests/support/user_sandbox_live.rs",
+                "tests/user_sandbox_docker_live/extra.rs",
             ):
                 with self.subTest(relative_path=relative_path):
                     plan = planner.build_plan(
@@ -638,6 +830,28 @@ class RebornPrTestPlanTests(unittest.TestCase):
         self.assertTrue(docker_only_plan["run_sandbox_docker"])
         self.assertEqual(docker_only_plan["root_partitions"], [])
         self.assertEqual(docker_only_plan["integration_lanes"], [])
+
+    def test_sandbox_worker_helpers_are_not_unclassified_docker_paths(
+        self,
+    ) -> None:
+        for path in (
+            "docker/sandbox/ironclaw-exec",
+            "docker/sandbox/ironclaw-sandbox-idle",
+        ):
+            with self.subTest(path=path):
+                plan = self.plan("pull_request", [path])
+                self.assertEqual(plan["mode"], "selected")
+                self.assertTrue(plan["run_sandbox_docker"])
+                self.assertEqual(plan["crate_buckets"], [])
+                self.assertEqual(plan["root_partitions"], [])
+                self.assertEqual(plan["integration_lanes"], [])
+
+        unrelated_path = "docker/unrelated-helper"
+        with (
+            self.subTest(path=unrelated_path),
+            self.assertRaisesRegex(ValueError, "unclassified pull-request path"),
+        ):
+            self.plan("pull_request", [unrelated_path])
 
     def test_empty_diff_fails_fast(self) -> None:
         with self.assertRaisesRegex(ValueError, "empty pull-request diff"):
@@ -833,6 +1047,8 @@ class RebornPrTestPlanTests(unittest.TestCase):
             "LICENSE-APACHE",
             "LICENSE-MIT",
             "scripts/check_no_panics.py",
+            "scripts/check-type-duplicates.py",
+            "scripts/test-check-type-duplicates.py",
             "scripts/dev_metrics.py",
             "scripts/pre-commit-safety.sh",
             "scripts/test-mutation-audit.sh",
@@ -903,10 +1119,10 @@ class RebornPrTestPlanTests(unittest.TestCase):
         lane_runner = (
             ROOT / "scripts/ci/reborn-coverage-lane-run.sh"
         ).read_text(encoding="utf-8")
-        self.assertIn("reborn_(integration_|generated_)", lane_runner)
+        self.assertIn("integration_test_inventory.py", lane_runner)
+        self.assertIn(".tests[]", lane_runner)
         self.assertIn(
-            'cargo test -p ironclaw_integration_tests "${test_args[@]}" '
-            "\\\n      --ignore-rust-version",
+            'cargo nextest run --profile ci -p ironclaw_integration_tests "${test_args[@]}"',
             lane_runner,
         )
 
@@ -916,9 +1132,15 @@ class RebornPrTestPlanTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn(
             'cargo test -p ironclaw_integration_tests "${test_args[@]}" '
-            "\\\n      --ignore-rust-version -- --nocapture",
+            "\\\n    --no-fail-fast --ignore-rust-version -- --nocapture",
             lane_runner,
         )
+        local_ratchet = (
+            ROOT / "scripts/ci/reborn-local-coverage-ratchet.sh"
+        ).read_text(encoding="utf-8")
+        self.assertIn('REBORN_COV_LANES_JSON="[${lane_json}]"', local_ratchet)
+        self.assertNotIn("REBORN_COV_LANE_MODE", local_ratchet)
+        self.assertNotIn("REBORN_COV_LANE_INDEX", local_ratchet)
 
     def test_unmapped_crate_path_widens_instead_of_refusing(self) -> None:
         """A crate path with no owning package widens to the exhaustive plan.
@@ -946,12 +1168,15 @@ class RebornPrTestPlanTests(unittest.TestCase):
             "vendor/rustls-webpki-legacy/src/verify_cert.rs",
             "vendor/PATCHES.md",
         ):
-            with self.subTest(path=path):
-                plan = self.plan("pull_request", [path])
-                self.assertEqual(plan["mode"], "full")
-                self.assertEqual(plan["root_partitions"], [0, 1, 2, 3])
-                self.assertEqual(plan["integration_lanes"], [0, 1, 2, 3, "groups"])
-                self.assertIn("vendored production dependency changed", plan["reasons"][0])
+            for event in ("pull_request", "merge_group"):
+                with self.subTest(path=path, event=event):
+                    plan = self.plan(event, [path])
+                    self.assertEqual(plan["mode"], "full")
+                    self.assertEqual(plan["affected_packages"], self.canonical)
+                    self.assertEqual(plan["root_partitions"], [0, 1, 2, 3])
+                    self.assertEqual(plan["integration_lanes"], [0, 1, 2, 3, "groups"])
+                    self.assertTrue(plan["run_sandbox_docker"])
+                    self.assertIn("vendored production dependency changed", plan["reasons"][0])
 
         # A known broad dependency change must not hide unknown inputs.
         with self.assertRaisesRegex(ValueError, "unclassified pull-request path"):
@@ -990,13 +1215,100 @@ class RebornPrTestPlanTests(unittest.TestCase):
         self.assertEqual(plan["mode"], "full")
         self.assertEqual(plan["root_partitions"], [0, 1, 2, 3])
         self.assertEqual(plan["integration_lanes"], [0, 1, 2, 3, "groups"])
-        self.assertIn("shared sccache action changed", plan["reasons"][0])
+        self.assertIn("shared reborn action changed", plan["reasons"][0])
 
         with self.assertRaisesRegex(ValueError, "unmapped test or CI path"):
             self.plan(
                 "pull_request",
                 [
                     ".github/actions/setup-sccache-dist/action.yml",
+                    ".github/actions/some-undecided-action/action.yml",
+                ],
+            )
+
+    def test_shared_setup_rust_action_widens_to_exhaustive_plan(self) -> None:
+        """The shared setup-rust action installs Rust for every Reborn test lane.
+
+        Regression for the T1 CI-expedite landing: every `Tests (Reborn)` job
+        now installs Rust through `.github/actions/setup-rust` instead of a
+        bare `dtolnay/rust-toolchain` step, but the planner's fail-closed arm
+        for `.github/actions/**` had no rule for it — failing `Detect Reborn
+        test scope` on the very PR that introduced the composite.
+        """
+        plan = self.plan("pull_request", [".github/actions/setup-rust/action.yml"])
+        # Full field-by-field equality, not a handful of spot checks: an
+        # exhaustive plan has ten fields besides `reasons` that a partial
+        # assertion would leave silently unpinned (e.g. `run_sandbox_docker`
+        # regressing to False on a "full" plan would pass every check this
+        # test used to make).
+        self.assertEqual(
+            plan,
+            {
+                "mode": "full",
+                "reasons": [
+                    "shared reborn action changed; this PR runs the "
+                    "exhaustive plan"
+                ],
+                "changed_packages": [],
+                "affected_packages": ["alpha", "beta", "gamma"],
+                "crate_buckets": [
+                    {"name": "selected", "packages": ["alpha", "beta", "gamma"]}
+                ],
+                "root_partitions": [0, 1, 2, 3],
+                "integration_lanes": [0, 1, 2, 3, "groups"],
+                "run_qa_replay": True,
+                "run_sandbox_docker": True,
+                "coverage_mode": "full",
+            },
+        )
+
+        with self.assertRaisesRegex(ValueError, "unmapped test or CI path"):
+            self.plan(
+                "pull_request",
+                [
+                    ".github/actions/setup-rust/action.yml",
+                    ".github/actions/some-undecided-action/action.yml",
+                ],
+            )
+
+    def test_shared_install_cargo_component_action_widens_to_exhaustive_plan(self) -> None:
+        """install-cargo-component is the third shared action, and needs the same pin.
+
+        Its two siblings each have a widening test; this one had only the
+        `.github/actions/**` sweep, which asserts the planner does not RAISE
+        but never checks the mode it returns. A mis-ordering against
+        PR_STATIC_CONTROL_FRAGMENTS could drop this path to a `none` or
+        `selected` plan and the sweep would still pass.
+        """
+        plan = self.plan("pull_request", [".github/actions/install-cargo-component/action.yml"])
+        # Full field-by-field equality, not a handful of spot checks: an
+        # exhaustive plan has ten fields besides `reasons` that a partial
+        # assertion would leave silently unpinned (e.g. `run_sandbox_docker`
+        # regressing to False on a "full" plan would pass every check this
+        # test used to make).
+        self.assertEqual(
+            plan,
+            {
+                "mode": "full",
+                "reasons": ["shared reborn action changed; this PR runs the exhaustive plan"],
+                "changed_packages": [],
+                "affected_packages": ["alpha", "beta", "gamma"],
+                "crate_buckets": [
+                    {"name": "selected", "packages": ["alpha", "beta", "gamma"]}
+                ],
+                "root_partitions": [0, 1, 2, 3],
+                "integration_lanes": [0, 1, 2, 3, "groups"],
+                "run_qa_replay": True,
+                "run_sandbox_docker": True,
+                "coverage_mode": "full",
+            },
+        )
+
+        with self.assertRaisesRegex(ValueError, "unmapped test or CI path"):
+            self.plan(
+                "pull_request",
+                [
+                    ".github/actions/install-cargo-component/action.yml",
                     ".github/actions/some-undecided-action/action.yml",
                 ],
             )
@@ -1065,7 +1377,25 @@ class RebornPrTestPlanTests(unittest.TestCase):
                 self.assertNotEqual(paired["crate_buckets"], [], path)
 
     def test_repo_wide_test_guidance_selects_no_rust_lane(self) -> None:
-        for path in ("tests/CLAUDE.md", "tests/integration/CLAUDE.md"):
+        """Every path in IGNORED_GUIDANCE_PATHS, including the `CLAUDE.md`
+        alias symlinks the AGENTS.md/CLAUDE.md rename (#7797) introduced and
+        the parity-QA support pair, must select nothing on its own.
+
+        Regression: `tests/CLAUDE.md` used to be a real file; the rename
+        converted it (and its siblings) to `CLAUDE.md -> AGENTS.md` symlinks.
+        `git diff --name-only` still reports the path as changed on that
+        conversion, and only the new `AGENTS.md` half was ever added to
+        `IGNORED_GUIDANCE_PATHS` — so the alias half fell through to the
+        unmapped-path fail-closed arm and aborted the whole `Tests (Reborn)`
+        roll-up (`unmapped test or CI path: tests/CLAUDE.md`)."""
+        for path in (
+            "tests/AGENTS.md",
+            "tests/CLAUDE.md",
+            "tests/integration/AGENTS.md",
+            "tests/integration/CLAUDE.md",
+            "tests/support/reborn_parity_qa/AGENTS.md",
+            "tests/support/reborn_parity_qa/CLAUDE.md",
+        ):
             with self.subTest(path=path):
                 plan = self.plan("pull_request", [path])
                 self.assertEqual(plan["mode"], "none")
@@ -1138,6 +1468,95 @@ class RebornPrTestPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unclassified pull-request path"):
             self.plan("pull_request", [".github/labeler.yml"])
 
+    def test_dist_build_setup_fragment_is_classified_as_static_control(self) -> None:
+        """`.github/dist-build-setup.yml` is workflow source outside `workflows/`.
+
+        Regression for a real red on PR #7821: that PR edited the fragment,
+        the planner had no rule for it, and the fail-closed arm took the whole
+        `Build affected-area test plan` step down — the plan step failed before
+        it could schedule anything, so a PR touching only CI plumbing could not
+        report. Exactly the `pull_request_template.md` gap above, one directory
+        over.
+
+        cargo-dist re-inlines this file into `.github/workflows/`
+        `ironclaw-release.yml` on every `dist generate`, so it is the same
+        static control as the workflow it becomes, and no Reborn lane reads it.
+
+        Paired assertions, same shape as the sibling tests: accepted AND
+        selects no Rust lane, with a real change riding along still selecting
+        its lane, and an undecided `.github/` neighbour still refusing.
+        """
+        plan = self.plan("pull_request", [".github/dist-build-setup.yml"])
+        self.assertEqual(plan["mode"], "none")
+        self.assertEqual(plan["crate_buckets"], [])
+        self.assertEqual(plan["root_partitions"], [])
+        self.assertEqual(plan["integration_lanes"], [])
+
+        paired = self.plan(
+            "pull_request",
+            [".github/dist-build-setup.yml", "crates/alpha/src/lib.rs"],
+        )
+        self.assertEqual(paired["mode"], "selected")
+        self.assertNotEqual(paired["crate_buckets"], [])
+
+        with self.assertRaisesRegex(ValueError, "unclassified pull-request path"):
+            self.plan("pull_request", [".github/labeler.yml"])
+
+    def test_every_workflow_source_under_github_is_classified(self) -> None:
+        """Every file that makes CI *run* must be classified, with no gaps.
+
+        Scoped deliberately to `.github/actions/**` and the cargo-dist
+        fragment — the composite actions and workflow source that jobs
+        execute. `.github/workflows/**` is already covered wholesale by
+        `PR_STATIC_CONTROL_PREFIXES`.
+
+        NOT a sweep of all of `.github/`. Fail-closed on an undecided path is
+        this planner's intended behaviour, and the sibling test above pins
+        `.github/labeler.yml` refusing on purpose. The line drawn here is
+        between "config someone may deliberately leave undecided" and "source
+        a job runs", where a refusal is always a latent red plan step.
+
+        This test found `.github/actions/install-cargo-component/action.yml`,
+        unmapped since it was added; `.github/dist-build-setup.yml` is the gap
+        that actually went red on PR #7821.
+
+        Known remaining refusals outside this scope, reported rather than
+        silently mapped: `.github/labeler.yml` (pinned as refusing by the test
+        above) and the six `.github/scripts/*.sh|.py` PR-automation helpers.
+        `ci-job-result-ok.sh` in particular is invoked by workflows, so it is a
+        latent plan-step break of the same class — mapping it is a deliberate
+        policy call for the planner's owner, not a drive-by.
+        """
+        root = Path(__file__).resolve().parents[2]
+        sources = sorted(
+            str(child.relative_to(root))
+            for child in (root / ".github" / "actions").rglob("*")
+            if child.is_file()
+        )
+        sources.append(".github/dist-build-setup.yml")
+        self.assertTrue(
+            (root / ".github" / "dist-build-setup.yml").is_file(),
+            "the cargo-dist fragment should exist; update this test if it moved",
+        )
+        self.assertGreater(len(sources), 1, ".github/actions should not be empty")
+
+        refused = []
+        for path in sources:
+            try:
+                # Real owners, not the fake workspace: some entries name a
+                # real crate file as their owner, which the synthetic package
+                # list cannot resolve.
+                self.plan_real_owners([path])
+            except ValueError as error:
+                message = str(error)
+                if "unclassified pull-request path" in message or (
+                    "unmapped test or CI path" in message
+                ):
+                    refused.append(f"{path}: {message}")
+                else:
+                    raise
+        self.assertEqual([], refused)
+
     def test_dependabot_config_routes_to_linked_device_supply_chain_test(self) -> None:
         """The config is an asserted input of the linked-device pin test."""
         plan = self.plan_real_owners([".github/dependabot.yml"])
@@ -1187,6 +1606,7 @@ class RebornPrTestPlanTests(unittest.TestCase):
         shape as the `.claude/` gap the CHECKLIST row already records.
         """
         for path in (
+            "tests/test_smoke_release_binary.py",
             "scripts/no_panics_reborn_baseline.txt",
             "scripts/reborn-e2e-rust.sh",
             "scripts/check-version-bumps.sh",
@@ -1418,9 +1838,9 @@ class RebornPrTestPlanTests(unittest.TestCase):
             "skills/routine-advisor/SKILL.md",
             # Depth-independent: the bundler recurses, so a skill's auxiliary
             # Markdown two levels down is embedded the same as its SKILL.md.
-            "skills/github/references/workflows.md",
+            "skills/example/references/workflows.md",
             # Non-Markdown skill files ride the plain asset arm.
-            "skills/code-review/checklist.toml",
+            "skills/example/checklist.toml",
         ):
             with self.subTest(path=path):
                 plan = self.plan_real_owners([path])
@@ -1521,8 +1941,8 @@ class RebornPrTestPlanTests(unittest.TestCase):
     # covered by `test_repo_root_example_env_is_classified_and_selects_no_rust_lane`
     # above — main classified it independently via `IGNORED_ROOT_FILES` while
     # this branch was in flight, same fix by the same route.
-    def test_reborn_container_entrypoint_is_owned_by_code_style(self) -> None:
-        """`docker/reborn/entrypoint.sh` is shell that Code Style self-tests.
+    def test_reborn_container_startup_scripts_are_owned_by_static_gates(self) -> None:
+        """The Reborn startup scripts are shell with explicit static owners.
 
         Second half of the same rejection. It is deliberately *not* an ignore:
         the plan names an owner, because one exists —
@@ -1531,13 +1951,18 @@ class RebornPrTestPlanTests(unittest.TestCase):
         filter lights that lane for this exact path. No Reborn Rust lane
         executes it, so it selects nothing here.
         """
-        plan = self.plan("pull_request", ["docker/reborn/entrypoint.sh"])
-        self.assertEqual(plan["mode"], "none")
-        self.assertEqual(plan["crate_buckets"], [])
-        self.assertIn(
-            "static CI or workspace-policy checks own: docker/reborn/entrypoint.sh",
-            plan["reasons"],
-        )
+        for path in (
+            "docker/reborn/entrypoint.sh",
+            "docker/reborn/start-sshd.sh",
+        ):
+            with self.subTest(path=path):
+                plan = self.plan("pull_request", [path])
+                self.assertEqual(plan["mode"], "none")
+                self.assertEqual(plan["crate_buckets"], [])
+                self.assertIn(
+                    f"static CI or workspace-policy checks own: {path}",
+                    plan["reasons"],
+                )
 
     def test_classified_operator_paths_do_not_mask_a_real_lane(self) -> None:
         """Neither classification may swallow its neighbours.
@@ -1552,6 +1977,7 @@ class RebornPrTestPlanTests(unittest.TestCase):
             [
                 ".env.example",
                 "docker/reborn/entrypoint.sh",
+                "docker/reborn/start-sshd.sh",
                 "crates/alpha/src/lib.rs",
             ],
         )
@@ -1659,6 +2085,115 @@ class RebornPrTestPlanTests(unittest.TestCase):
         self.assertEqual(plan["mode"], "selected")
         self.assertNotEqual(plan["crate_buckets"], [])
 
+    def test_published_docs_page_runs_the_registry_docs_sweep(self) -> None:
+        """A published `docs/` page selects the doc-fact sweep instead of
+        planning `mode=none` (#7378: docs-only PRs merged green while cargo
+        tests read their pages)."""
+        plan = self.plan_real_owners(["docs/extensions/building-a-tool.md"])
+        self.assertEqual(plan["mode"], "selected")
+        self.assertEqual(plan["changed_packages"], ["ironclaw_extension_registry"])
+        self.assertEqual(plan["affected_packages"], ["ironclaw_extension_registry"])
+        self.assertEqual(
+            plan["crate_buckets"],
+            [
+                {
+                    "name": "selected",
+                    "packages": ["ironclaw_extension_registry"],
+                    "exact_targets": [
+                        {
+                            "package": "ironclaw_extension_registry",
+                            "kind": "test",
+                            "name": "docs_manifest_schema_version",
+                        }
+                    ],
+                }
+            ],
+        )
+
+    def test_doc_fact_pinned_pages_add_their_owning_crate(self) -> None:
+        """The two pinned pages also select their owning crate's doc-fact
+        test, with no reverse-dependency widening."""
+        cli = self.plan_real_owners(["docs/using/cli.mdx"])
+        self.assertEqual(
+            cli["changed_packages"], ["ironclaw", "ironclaw_extension_registry"]
+        )
+        self.assertEqual(
+            cli["affected_packages"], ["ironclaw", "ironclaw_extension_registry"]
+        )
+        self.assertEqual(
+            cli["crate_buckets"][0]["exact_targets"],
+            [
+                {"package": "ironclaw", "kind": "test", "name": "docs_cli_reference"},
+                {
+                    "package": "ironclaw_extension_registry",
+                    "kind": "test",
+                    "name": "docs_manifest_schema_version",
+                },
+            ],
+        )
+        responses = self.plan_real_owners(["docs/api/responses.mdx"])
+        self.assertEqual(
+            responses["changed_packages"],
+            ["ironclaw_extension_registry", "ironclaw_openai_compat"],
+        )
+        self.assertEqual(
+            responses["crate_buckets"][0]["exact_targets"],
+            [
+                {
+                    "package": "ironclaw_extension_registry",
+                    "kind": "test",
+                    "name": "docs_manifest_schema_version",
+                },
+                {
+                    "package": "ironclaw_openai_compat",
+                    "kind": "test",
+                    "name": "docs_responses_contract",
+                },
+            ],
+        )
+
+    def test_mintignore_edit_runs_the_published_sweep(self) -> None:
+        """A fence edit changes the sweep's scope, so it must run the sweep."""
+        plan = self.plan_real_owners(["docs/.mintignore"])
+        self.assertEqual(plan["mode"], "selected")
+        self.assertEqual(plan["changed_packages"], ["ironclaw_extension_registry"])
+        self.assertEqual(
+            plan["crate_buckets"][0]["exact_targets"],
+            [
+                {
+                    "package": "ironclaw_extension_registry",
+                    "kind": "test",
+                    "name": "docs_manifest_schema_version",
+                }
+            ],
+        )
+
+    def test_absent_mintignore_means_no_fence_not_a_crash(self) -> None:
+        """Deleting docs/.mintignore must widen routing to every page (the
+        boundary script's missing-file semantics), not crash the planner."""
+        planner._publication_fence.cache_clear()
+        self.addCleanup(planner._publication_fence.cache_clear)
+        with mock.patch.object(planner, "DOCS_MINTIGNORE", "docs/.mintignore-gone"):
+            plan = self.plan_real_owners(["docs/internal/plans/whatever.md"])
+        self.assertEqual(plan["changed_packages"], ["ironclaw_extension_registry"])
+
+    def test_fenced_and_non_page_docs_stay_prose(self) -> None:
+        """Fenced trees (unpublished, read by no cargo test) and non-Markdown
+        docs files keep the prose classification."""
+        for path in (
+            "docs/internal/plans/2026-08-07-doc-truth-pipeline.md",
+            "docs/internal/reborn/README.md",
+            "docs/internal/reborn/contracts/extensions.md",
+            "docs/drafts/upcoming.mdx",
+            "docs/using/preview.draft.mdx",
+            "docs/docs.json",
+            "docs/images/logo.png",
+        ):
+            with self.subTest(path=path):
+                plan = self.plan("pull_request", [path])
+                self.assertEqual(plan["mode"], "none")
+                self.assertEqual(plan["crate_buckets"], [])
+
     def test_agent_guidance_paths_are_prose_and_select_nothing(self) -> None:
         """`.claude/**` is guidance, like `docs/**`.
 
@@ -1761,6 +2296,25 @@ class RebornPrTestPlanTests(unittest.TestCase):
         self.assertEqual(plan["mode"], "selected")
         self.assertEqual(plan["integration_lanes"], [lane])
 
+    def test_group_scenario_selects_the_group_lane(self) -> None:
+        plan = self.plan(
+            "pull_request",
+            [
+                "tests/integration/group_extensions/scenario_install_then_visible_cross_thread.rs"
+            ],
+        )
+        self.assertEqual(plan["mode"], "selected")
+        self.assertEqual(plan["integration_lanes"], ["groups"])
+
+    def test_unregistered_group_entrypoint_selects_validation_lane(self) -> None:
+        for path in (
+            "tests/integration/group_future/main.rs",
+            "tests/integration/group_/main.rs",
+        ):
+            with self.subTest(path=path):
+                plan = self.plan("pull_request", [path])
+                self.assertEqual(plan["integration_lanes"], ["groups"])
+
     def test_shared_test_support_uses_representative_pr_lanes(self) -> None:
         root_plan = self.plan(
             "pull_request", ["tests/support/reborn_parity_qa/assertions.rs"]
@@ -1771,6 +2325,10 @@ class RebornPrTestPlanTests(unittest.TestCase):
         self.assertEqual(root_plan["root_partitions"], [0])
         self.assertEqual(integration_plan["integration_lanes"], [0])
 
+        trace_plan = self.plan("pull_request", ["tests/support/trace_llm.rs"])
+        self.assertEqual(trace_plan["integration_lanes"], [0])
+        self.assertEqual(trace_plan["root_partitions"], [0])
+
     def test_direct_root_support_runs_both_representative_tiers(self) -> None:
         # tests/support/mod.rs is compiled into the root suites AND the
         # integration group targets (via `#[path = "../../support/mod.rs"]`),
@@ -1778,6 +2336,27 @@ class RebornPrTestPlanTests(unittest.TestCase):
         plan = self.plan("pull_request", ["tests/support/mod.rs"])
         self.assertEqual(plan["root_partitions"], [0])
         self.assertEqual(plan["integration_lanes"], [0])
+
+    def test_merge_group_shared_root_support_runs_every_root_partition(self) -> None:
+        for path in (
+            "tests/support/reborn_parity_qa/assertions.rs",
+            "tests/support/mod.rs",
+        ):
+            with self.subTest(path=path):
+                plan = self.plan("merge_group", [path])
+                self.assertEqual(plan["root_partitions"], [0, 1, 2, 3])
+
+    def test_merge_group_shared_integration_support_runs_every_integration_lane(
+        self,
+    ) -> None:
+        for path in ("tests/integration/support/database.rs", "tests/support/mod.rs"):
+            with self.subTest(path=path):
+                plan = self.plan("merge_group", [path])
+                self.assertEqual(
+                    plan["integration_lanes"], [0, 1, 2, 3, "groups"]
+                )
+                self.assertNotIn("run_group_tests", plan)
+
 
     def test_owned_integration_support_selects_its_exact_lane(self) -> None:
         for path, owner in planner.INTEGRATION_SUPPORT_OWNERS.items():
@@ -1939,12 +2518,18 @@ class RebornPrTestPlanTests(unittest.TestCase):
         self.assertIn('--base-sha "$BASE_SHA"', workflow)
         self.assertIn("needs.changes.outputs.crate_buckets", workflow)
         self.assertIn("needs.changes.outputs.root_partitions", workflow)
-        self.assertIn("needs.changes.outputs.integration_lanes", workflow)
+        self.assertIn("needs.changes.outputs.integration_batches", workflow)
         self.assertIn("needs.changes.outputs.run_sandbox_docker", workflow)
-        self.assertIn("--test user_sandbox_docker_live", workflow)
+        self.assertNotIn("run_group_tests", workflow)
+        self.assertNotIn("  reborn-group-tests:", workflow)
+        self.assertIn(
+            "cargo test -p ironclaw_sandbox --test user_sandbox_docker_live "
+            "-- --nocapture --test-threads=1",
+            workflow,
+        )
         self.assertIn("--test reborn_integration_sandbox_shell_turn", workflow)
         self.assertIn(
-            '"${feature_args[@]}" --ignore-rust-version --all-targets',
+            'cargo test "${cargo_package_args[@]}"',
             workflow,
         )
         self.assertIn(
@@ -1952,6 +2537,23 @@ class RebornPrTestPlanTests(unittest.TestCase):
             '                "${package_args[@]}" "${feature_args[@]}"',
             workflow,
         )
+        crate_job = workflow.split("\n  crate-tests:\n", 1)[1].split(
+            "\n  reborn-root-tests:\n", 1
+        )[0]
+        integration_job = workflow.split(
+            "  reborn-integration-coverage:", 1
+        )[1].split("  coverage-report:", 1)[0]
+        self.assertIn("CARGO_PACKAGES:", crate_job)
+        self.assertIn("cargo-nextest@0.9.154", crate_job)
+        self.assertIn(
+            "taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39",
+            crate_job,
+        )
+        self.assertIn("cargo nextest run --profile ci", crate_job)
+        self.assertIn("--test-threads 4 --all-targets", crate_job)
+        self.assertIn("--no-tests pass", crate_job)
+        self.assertIn('if [[ "$(jq \'length\' <<< "${EXACT_TARGETS}")" -gt 0 ]]', crate_job)
+        self.assertIn("run-hermetic-deterministic-suite.sh command", crate_job)
         self.assertNotIn('coverage/${package}.lcov', workflow)
         self.assertIn(
             "max-parallel: ${{ github.event_name == 'pull_request' && 3 || 14 }}",
@@ -1962,9 +2564,23 @@ class RebornPrTestPlanTests(unittest.TestCase):
             workflow,
         )
         self.assertIn(
+            "batch: ${{ fromJSON(needs.changes.outputs.integration_batches) }}",
+            workflow,
+        )
+        self.assertIn(
+            "[.integration_lanes[] | {id: tostring, lanes: [.]}]", workflow
+        )
+        self.assertIn('[{id: "selected", lanes: .integration_lanes}]', workflow)
+        self.assertNotIn(
             "max-parallel: ${{ github.event_name == 'pull_request' && 1 || 5 }}",
             workflow,
         )
+        self.assertIn(
+            "timeout-minutes: ${{ github.event_name == 'push' && 120 || 300 }}",
+            integration_job,
+        )
+        self.assertIn("cargo-nextest@0.9.154", integration_job)
+        self.assertNotIn("setup-sccache-dist", integration_job)
         self.assertIn("github.event.merge_group.base_sha", workflow)
         self.assertIn(
             "ran with result '${result}' despite planned=false",
@@ -1984,6 +2600,153 @@ class RebornPrTestPlanTests(unittest.TestCase):
             workflow,
         )
 
+    def test_workflow_rejects_cargo_packages_outside_bucket(self) -> None:
+        workflow = (ROOT / ".github/workflows/reborn-tests.yml").read_text(
+            encoding="utf-8"
+        )
+        crate_job = workflow.split("\n  crate-tests:\n", 1)[1].split(
+            "\n  reborn-root-tests:\n", 1
+        )[0]
+        match = re.search(
+            r'if ! jq -e --argjson packages "\$\{BUCKET_PACKAGES\}" \'\n'
+            r"(?P<expression>.*?)\n          ' <<< \"\$\{CARGO_PACKAGES\}\"",
+            crate_job,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match, "crate runner must validate cargo_packages")
+        expression = match.group("expression").strip()  # type: ignore[union-attr]
+
+        def validate(cargo_packages: list[str]) -> bool:
+            completed = subprocess.run(
+                [
+                    "jq",
+                    "-e",
+                    "--argjson",
+                    "packages",
+                    '["ironclaw", "ironclaw_host_ingress"]',
+                    expression,
+                ],
+                input=json.dumps(cargo_packages),
+                capture_output=True,
+                text=True,
+            )
+            return completed.returncode == 0
+
+        self.assertTrue(validate(["ironclaw_host_ingress"]))
+        self.assertTrue(validate([]))
+        self.assertFalse(validate(["not-in-the-bucket"]))
+        self.assertFalse(validate(["ironclaw", "ironclaw"]))
+
+    def test_workflow_installs_nextest_only_for_buckets_that_use_it(self) -> None:
+        workflow = (ROOT / ".github/workflows/reborn-tests.yml").read_text(
+            encoding="utf-8"
+        )
+        crate_job = workflow.split("\n  crate-tests:\n", 1)[1].split(
+            "\n  reborn-root-tests:\n", 1
+        )[0]
+        settings = crate_job.split("      - name: Resolve bucket settings", 1)[
+            1
+        ].split("      - name: Pre-pull Postgres test image", 1)[0]
+        install = crate_job.split("      - name: Install cargo-nextest", 1)[1].split(
+            "      - name: Run crate tests", 1
+        )[0]
+
+        self.assertIn("CARGO_PACKAGES:", settings)
+        self.assertIn("EXACT_TARGETS:", settings)
+        self.assertIn("needs_nextest=false", settings)
+        self.assertIn('echo "needs_nextest=${needs_nextest}"', settings)
+        self.assertIn(
+            "steps.bucket-settings.outputs.needs_nextest == 'true'", install
+        )
+        match = re.search(
+            r'--argjson exact_targets "\$\{EXACT_TARGETS\}" \'\n'
+            r"(?P<expression>.*?)\n            ' >/dev/null",
+            settings,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match, "bucket settings must derive nextest usage")
+        expression = match.group("expression").strip()  # type: ignore[union-attr]
+
+        def needs_nextest(
+            packages: list[str], cargo_packages: list[str], exact_targets: list[object]
+        ) -> bool:
+            completed = subprocess.run(
+                [
+                    "jq",
+                    "-e",
+                    "-n",
+                    "--argjson",
+                    "packages",
+                    json.dumps(packages),
+                    "--argjson",
+                    "cargo_packages",
+                    json.dumps(cargo_packages),
+                    "--argjson",
+                    "exact_targets",
+                    json.dumps(exact_targets),
+                    expression,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            return completed.returncode == 0
+
+        self.assertTrue(needs_nextest(["alpha", "beta"], ["beta"], []))
+        self.assertFalse(needs_nextest(["alpha"], ["alpha"], []))
+        self.assertFalse(
+            needs_nextest(
+                ["alpha"], [], [{"package": "alpha", "kind": "test", "name": "x"}]
+            )
+        )
+
+    def test_workflow_validates_process_local_groups_against_inventory(self) -> None:
+        workflow = (ROOT / ".github/workflows/reborn-tests.yml").read_text(
+            encoding="utf-8"
+        )
+        crate_job = workflow.split("\n  crate-tests:\n", 1)[1].split(
+            "\n  reborn-root-tests:\n", 1
+        )[0]
+        self.assertIn("cargo nextest show-config", crate_job)
+        self.assertIn("test-groups --profile ci", crate_job)
+        self.assertIn("group_test_specs=(", crate_job)
+        self.assertNotIn("done <<'GROUP_TESTS'", crate_job)
+        self.assertIn("ironclaw-smoke-process-local", crate_job)
+        self.assertIn(
+            "onboard_login_link_then_bearer_authorizes_a_protected_request",
+            crate_job,
+        )
+        self.assertIn("composition-runtime-process-local", crate_job)
+        self.assertIn(
+            "f1_happy_path_records_actual_usd_on_receipt",
+            crate_job,
+        )
+        self.assertIn(
+            "runtime_rejects_disabled_profile_before_local_substrate_lookup",
+            crate_job,
+        )
+        self.assertIn("ironclaw-cli-global-policy", crate_job)
+        self.assertIn(
+            "commands::traces::tests::opt_in_writes_runtime_owner_policy",
+            crate_job,
+        )
+
+    def test_crate_runner_shell_is_syntactically_valid(self) -> None:
+        workflow = (ROOT / ".github/workflows/reborn-tests.yml").read_text(
+            encoding="utf-8"
+        )
+        block = workflow.split("      - name: Run crate tests\n", 1)[1].split(
+            "      - name: Upload bucket lcov artifact\n", 1
+        )[0]
+        script = block.split("        run: |\n", 1)[1]
+        script = "\n".join(
+            line[10:] if line.startswith("          ") else line
+            for line in script.splitlines()
+        )
+        completed = subprocess.run(
+            ["bash", "-n"], input=script, capture_output=True, text=True
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
         code_style = (ROOT / ".github/workflows/code_style.yml").read_text(
             encoding="utf-8"
         )
@@ -1991,10 +2754,41 @@ class RebornPrTestPlanTests(unittest.TestCase):
             "python3 scripts/ci/changed_workspace_packages.py",
             code_style,
         )
+        self.assertIn(
+            "scripts/ci/test-ironclaw-integration-batch-runner.sh", code_style
+        )
+        self.assertIn('--event "${{ github.event_name }}"', code_style)
+        self.assertIn("clippy_scope:", code_style)
+        self.assertIn("needs.changes.outputs.clippy_scope == 'selected'", code_style)
         self.assertIn('package_args+=(-p "${package}")', code_style)
         self.assertIn("needs.changes.outputs.has_clippy == 'true'", code_style)
         self.assertIn(
-            "cargo clippy --all --tests --examples ${{ matrix.flags }} -- -D warnings",
+            "needs.changes.outputs.has_clippy == 'true' &&\n"
+            "      (needs.changes.outputs.has_code == 'true' ||\n"
+            "       needs.changes.outputs.clippy_scope == 'full')",
+            code_style,
+        )
+        self.assertIn(
+            'if [[ "${{ needs.changes.outputs.has_code }}" == "false" &&\n'
+            '                "${{ needs.changes.outputs.clippy_scope }}" != "full" ]]; then',
+            code_style,
+        )
+
+        self.assertIn('if [[ "${clippy_scope}" == "full" ]] ||', code_style)
+        self.assertIn(
+            "if: needs.changes.outputs.clippy_scope == 'full' && "
+            "github.event_name != 'pull_request'",
+            code_style,
+        )
+        self.assertIn(
+            'cargo clippy "${package_args[@]}" --all-targets', code_style
+        )
+        self.assertIn(
+            'cargo clippy "${package_args[@]}" -- -D warnings',
+            code_style,
+        )
+        self.assertIn(
+            "cargo clippy --all --all-targets ${{ matrix.flags }} -- -D warnings",
             code_style,
         )
         self.assertIn(
@@ -2006,6 +2800,262 @@ class RebornPrTestPlanTests(unittest.TestCase):
             '                    -p "${package}" "--${kind}" "${name}"',
             workflow,
         )
+
+    def test_nextest_process_local_tests_are_serialized_across_processes(self) -> None:
+        config = tomllib.loads(
+            (ROOT / ".config/nextest.toml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            config["test-groups"]["ironclaw-smoke-process-local"]["max-threads"],
+            1,
+        )
+        self.assertEqual(
+            config["test-groups"]["composition-runtime-process-local"][
+                "max-threads"
+            ],
+            1,
+        )
+        self.assertEqual(
+            config["test-groups"]["ironclaw-cli-global-policy"]["max-threads"],
+            1,
+        )
+        ci_overrides = config["profile"]["ci"]["overrides"]
+        self.assertTrue(
+            any(
+                override.get("filter") == 'package(ironclaw) & binary(smoke)'
+                and override.get("test-group")
+                == "ironclaw-smoke-process-local"
+                for override in ci_overrides
+            )
+        )
+        self.assertTrue(
+            any(
+                override.get("filter")
+                == (
+                    "package(ironclaw_composition) & "
+                    "(binary(budget_e2e) | binary(runtime))"
+                )
+                and override.get("test-group")
+                == "composition-runtime-process-local"
+                for override in ci_overrides
+            )
+        )
+        self.assertTrue(
+            any(
+                override.get("filter")
+                == (
+                    "package(ironclaw) & binary(ironclaw) & "
+                    "test(~commands::traces::tests::)"
+                )
+                and override.get("test-group") == "ironclaw-cli-global-policy"
+                for override in ci_overrides
+            )
+        )
+
+    def test_integration_batch_shape_matches_event(self) -> None:
+        workflow = (ROOT / ".github/workflows/reborn-tests.yml").read_text(
+            encoding="utf-8"
+        )
+        batch_block = workflow.split(
+            '          if [[ "${{ github.event_name }}" == "push" ]]; then', 1
+        )[1].split(
+            '          echo "integration_batches=${integration_batches}"', 1
+        )[0]
+        expressions = re.findall(
+            r"jq -c '([^']+)' <<< \"\$\{plan\}\"",
+            batch_block,
+        )
+        self.assertEqual(
+            len(expressions),
+            2,
+            "the workflow event branch must define push and non-push batches",
+        )
+        plan = json.dumps({"integration_lanes": [0, 1, 2, 3, "groups"]})
+
+        def evaluate(expression: str) -> list[dict[str, object]]:
+            completed = subprocess.run(
+                ["jq", "-c", expression],
+                input=plan,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return json.loads(completed.stdout)
+
+        self.assertEqual(
+            evaluate(expressions[0]),
+            [
+                {"id": "0", "lanes": [0]},
+                {"id": "1", "lanes": [1]},
+                {"id": "2", "lanes": [2]},
+                {"id": "3", "lanes": [3]},
+                {"id": "groups", "lanes": ["groups"]},
+            ],
+        )
+        self.assertEqual(
+            evaluate(expressions[1]),
+            [
+                {
+                    "id": "selected",
+                    "lanes": [0, 1, 2, 3, "groups"],
+                }
+            ],
+        )
+
+    def test_scope_checkouts_keep_pr_ancestry_and_bound_merge_group_fetches(
+        self,
+    ) -> None:
+        """PRs keep three-dot ancestry; merge groups fetch only their base."""
+        reborn_tests = (ROOT / ".github/workflows/reborn-tests.yml").read_text(
+            encoding="utf-8"
+        )
+        reborn_scope = reborn_tests.split("\n  changes:\n", 1)[1].split(
+            "\n  crate-tests:\n", 1
+        )[0]
+        self.assertIn(
+            "fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}",
+            reborn_scope,
+        )
+        self.assertIn("filter: blob:none", reborn_scope)
+        self.assertIn("github.event.merge_group.base_sha", reborn_scope)
+        self.assertIn(
+            'git fetch --no-tags --filter=blob:none --depth=1 origin "$BASE_SHA"',
+            reborn_scope,
+        )
+        self.assertIn(
+            'if [[ "${{ github.event_name }}" == "pull_request" || '
+            '"${{ github.event_name }}" == "merge_group" ]]; then',
+            reborn_scope,
+        )
+        self.assertIn('if [[ "${{ github.event_name }}" == "merge_group" ]]; then', reborn_scope)
+        self.assertIn('git diff --name-only "$BASE_SHA" "$HEAD_SHA"', reborn_scope)
+        self.assertIn('git diff --name-only "$BASE_SHA"..."$HEAD_SHA"', reborn_scope)
+        self.assertEqual(
+            reborn_scope.count('git diff --name-only "$BASE_SHA" "$HEAD_SHA"'),
+            1,
+        )
+        self.assertEqual(
+            reborn_scope.count('git diff --name-only "$BASE_SHA"..."$HEAD_SHA"'),
+            1,
+        )
+        self.assertIn("ref: ${{ inputs.ref || github.sha }}", reborn_scope)
+
+        code_style = (ROOT / ".github/workflows/code_style.yml").read_text(
+            encoding="utf-8"
+        )
+        style_scope = code_style.split("\n  changes:\n", 1)[1].split(
+            "\n  fast-checks:\n", 1
+        )[0]
+        self.assertIn(
+            "fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}",
+            style_scope,
+        )
+        self.assertIn("filter: blob:none", style_scope)
+        self.assertIn("github.event.merge_group.base_sha", style_scope)
+        self.assertIn(
+            'git fetch --no-tags --filter=blob:none --depth=1 origin "$BASE_SHA"',
+            style_scope,
+        )
+        self.assertIn('if [[ "${{ github.event_name }}" == "merge_group" ]]; then', style_scope)
+        self.assertIn('git diff --name-only "$BASE_SHA" "$HEAD_SHA"', style_scope)
+        self.assertIn('git diff --name-only "$BASE_SHA"..."$HEAD_SHA"', style_scope)
+        self.assertEqual(
+            style_scope.count('git diff --name-only "$BASE_SHA" "$HEAD_SHA"'),
+            1,
+        )
+        self.assertEqual(
+            style_scope.count('git diff --name-only "$BASE_SHA"..."$HEAD_SHA"'),
+            1,
+        )
+
+    def test_scope_diff_branches_execute_the_event_specific_revision_range(self) -> None:
+        """Execute each workflow's branch and inspect the git arguments it uses."""
+
+        workflows = (
+            (
+                ROOT / ".github/workflows/reborn-tests.yml",
+                '            if [[ "${{ github.event_name }}" == "merge_group" ]]; then',
+                "            changed_args=(--changed-files",
+                12,
+            ),
+            (
+                ROOT / ".github/workflows/code_style.yml",
+                '          if [[ "${{ github.event_name }}" == "merge_group" ]]; then',
+                '          printf \'%s\\n\' "$CHANGED_FILES" >',
+                10,
+            ),
+        )
+        expected_ranges = {
+            "merge_group": ["base-sha", "head-sha"],
+            "pull_request": ["base-sha...head-sha"],
+        }
+
+        for workflow_path, start, end, indentation in workflows:
+            workflow = workflow_path.read_text(encoding="utf-8")
+            block_start = workflow.index(start)
+            block_end = workflow.index(end, block_start)
+            block = workflow[block_start:block_end]
+            shell = "\n".join(
+                line[indentation:] if line else ""
+                for line in block.splitlines()
+            )
+            for event, expected_range in expected_ranges.items():
+                with self.subTest(workflow=workflow_path.name, event=event):
+                    rendered = shell.replace("${{ github.event_name }}", event)
+                    with tempfile.TemporaryDirectory() as temp:
+                        temp_path = Path(temp)
+                        bin_path = temp_path / "bin"
+                        bin_path.mkdir()
+                        git_log = temp_path / "git-args.txt"
+                        git_stub = bin_path / "git"
+                        git_stub.write_text(
+                            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$GIT_LOG\"\n",
+                            encoding="utf-8",
+                        )
+                        git_stub.chmod(0o755)
+                        environment = os.environ.copy()
+                        environment.update(
+                            {
+                                "BASE_SHA": "base-sha",
+                                "HEAD_SHA": "head-sha",
+                                "GIT_LOG": str(git_log),
+                                "PATH": f"{bin_path}{os.pathsep}{environment['PATH']}",
+                                "RUNNER_TEMP": str(temp_path),
+                            }
+                        )
+                        result = subprocess.run(
+                            ["bash", "-c", rendered],
+                            cwd=ROOT,
+                            env=environment,
+                            capture_output=True,
+                            text=True,
+                        )
+                        self.assertEqual(
+                            result.returncode,
+                            0,
+                            result.stderr,
+                        )
+                        self.assertEqual(
+                            git_log.read_text(encoding="utf-8").splitlines(),
+                            ["diff", "--name-only", *expected_range],
+                        )
+
+    def test_windows_push_clippy_keeps_tests_and_examples_scope(self) -> None:
+        code_style = (ROOT / ".github/workflows/code_style.yml").read_text(
+            encoding="utf-8"
+        )
+        windows_scope = code_style.split("\n  clippy-windows:\n", 1)[1].split(
+            "\n  reborn-cli-smoke:\n", 1
+        )[0]
+        self.assertIn(
+            "if: needs.changes.outputs.has_code == 'true' && github.event_name == 'push'",
+            windows_scope,
+        )
+        self.assertIn(
+            "run: cargo clippy --all --tests --examples ${{ matrix.flags }} -- -D warnings",
+            windows_scope,
+        )
+        self.assertNotIn("--all-targets", windows_scope)
 
     def test_pr_workflows_do_not_repeat_reborn_rust_contracts(self) -> None:
         code_style = (ROOT / ".github/workflows/code_style.yml").read_text(

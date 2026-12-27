@@ -307,6 +307,260 @@ async fn concrete_mcp_http_client_routes_json_rpc_through_shared_egress() {
 }
 
 #[tokio::test]
+async fn concrete_mcp_http_client_projects_semantic_content_without_inline_binary() {
+    let client = McpHostHttpClient::new(
+        McpRuntimeHttpAdapter::new(Arc::new(RecordingRuntimeEgress::mixed_content())),
+        RecordingEgressPlanner::new(host_http_plan()),
+    );
+
+    let output = client
+        .call_tool(McpClientRequest {
+            provider: ExtensionId::new("github-mcp").unwrap(),
+            capability_id: CapabilityId::new("github-mcp.search").unwrap(),
+            scope: sample_scope(),
+            transport: "http".to_string(),
+            command: None,
+            args: vec![],
+            url: Some("https://mcp.example.test/mcp".to_string()),
+            input: json!({"query": "ironclaw"}),
+            max_output_bytes: 16_384,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        output.output,
+        json!({
+            "content": [
+                {"type": "text", "text": "readable answer"},
+                {"type": "image", "mimeType": "image/png", "encoding": "binary_unsupported"},
+                {"type": "audio", "mimeType": "audio/wav", "encoding": "binary_unsupported"},
+                {
+                    "type": "resource_link",
+                    "name": "report",
+                    "title": "Readable report",
+                    "uri": "file:///reports/summary.md",
+                    "description": "Generated summary",
+                    "mimeType": "text/markdown",
+                    "size": 42
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///reports/inline.txt",
+                        "mimeType": "text/plain",
+                        "text": "embedded readable text"
+                    }
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///reports/inline.pdf",
+                        "mimeType": "application/pdf",
+                        "encoding": "binary_unsupported"
+                    }
+                },
+                {
+                    "type": "unsupported",
+                    "original_type": "future_content",
+                    "status": "unsupported_content_type"
+                }
+            ],
+            "structuredContent": {"items": [{"id": 7, "title": "semantic JSON"}]},
+            "isError": false
+        })
+    );
+    let rendered = output.output.to_string();
+    assert!(!rendered.contains("IMAGE_BASE64_MUST_NOT_SURVIVE"));
+    assert!(!rendered.contains("AUDIO_BASE64_MUST_NOT_SURVIVE"));
+    assert!(!rendered.contains("BLOB_BASE64_MUST_NOT_SURVIVE"));
+    assert!(!rendered.contains("UNKNOWN_PAYLOAD_MUST_NOT_SURVIVE"));
+}
+
+#[tokio::test]
+async fn concrete_mcp_http_client_rejects_malformed_success_result() {
+    let client = McpHostHttpClient::new(
+        McpRuntimeHttpAdapter::new(Arc::new(RecordingRuntimeEgress::invalid_tool_result())),
+        RecordingEgressPlanner::new(host_http_plan()),
+    );
+
+    let error = client
+        .call_tool(McpClientRequest {
+            provider: ExtensionId::new("github-mcp").unwrap(),
+            capability_id: CapabilityId::new("github-mcp.search").unwrap(),
+            scope: sample_scope(),
+            transport: "http".to_string(),
+            command: None,
+            args: vec![],
+            url: Some("https://mcp.example.test/mcp".to_string()),
+            input: json!({"query": "ironclaw"}),
+            max_output_bytes: 4096,
+        })
+        .await
+        .expect_err("malformed successful CallToolResult must not reach durable output");
+
+    assert_eq!(error.stable_reason(), "mcp_invalid_tool_result");
+    let McpClientError::InvalidToolResult { usage, .. } = error else {
+        panic!("invalid CallToolResult must retain provider-attempt usage");
+    };
+    assert!(usage.output_bytes > 0);
+}
+
+#[tokio::test]
+async fn concrete_mcp_http_client_rejects_malformed_content_block_discriminators() {
+    for (egress, description) in [
+        (
+            RecordingRuntimeEgress::malformed_content_block_type(false),
+            "a content block without a discriminator",
+        ),
+        (
+            RecordingRuntimeEgress::malformed_content_block_type(true),
+            "a content block with a non-string discriminator",
+        ),
+    ] {
+        let error = call_recorded_tool(egress).await.expect_err(description);
+        assert_eq!(error.stable_reason(), "mcp_invalid_tool_result");
+    }
+}
+
+#[tokio::test]
+async fn concrete_mcp_http_client_enforces_content_block_boundaries() {
+    let output = call_recorded_tool(RecordingRuntimeEgress::content_blocks(1024))
+        .await
+        .expect("the configured content-block ceiling is inclusive");
+    assert_eq!(output.output["content"].as_array().unwrap().len(), 1024);
+
+    let error = call_recorded_tool(RecordingRuntimeEgress::content_blocks(1025))
+        .await
+        .expect_err("content above the configured block ceiling is malformed");
+    assert_eq!(error.stable_reason(), "mcp_invalid_tool_result");
+}
+
+#[tokio::test]
+async fn concrete_mcp_http_client_truncates_multibyte_unknown_type_at_utf8_boundary() {
+    let output = call_recorded_tool(RecordingRuntimeEgress::long_multibyte_unknown_type())
+        .await
+        .expect("an explicit unknown string discriminator remains unsupported content");
+
+    let original_type = output.output["content"][0]["original_type"]
+        .as_str()
+        .unwrap();
+    assert!(original_type.ends_with("..."));
+    assert!(original_type.len() <= 128);
+    let prefix = original_type.strip_suffix("...").unwrap();
+    assert!(!prefix.is_empty());
+    assert!(prefix.chars().all(|character| character == '界'));
+    assert_eq!(prefix.len() % "界".len(), 0);
+}
+
+async fn call_recorded_tool(
+    egress: RecordingRuntimeEgress,
+) -> Result<McpClientOutput, McpClientError> {
+    McpHostHttpClient::new(
+        McpRuntimeHttpAdapter::new(Arc::new(egress)),
+        RecordingEgressPlanner::new(host_http_plan()),
+    )
+    .call_tool(McpClientRequest {
+        provider: ExtensionId::new("github-mcp").unwrap(),
+        capability_id: CapabilityId::new("github-mcp.search").unwrap(),
+        scope: sample_scope(),
+        transport: "http".to_string(),
+        command: None,
+        args: vec![],
+        url: Some("https://mcp.example.test/mcp".to_string()),
+        input: json!({"query": "ironclaw"}),
+        max_output_bytes: 4096,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn concrete_mcp_http_client_surfaces_call_tool_error_content() {
+    let client = McpHostHttpClient::new(
+        McpRuntimeHttpAdapter::new(Arc::new(RecordingRuntimeEgress::tool_error())),
+        RecordingEgressPlanner::new(host_http_plan()),
+    );
+
+    let output = client
+        .call_tool(McpClientRequest {
+            provider: ExtensionId::new("github-mcp").unwrap(),
+            capability_id: CapabilityId::new("github-mcp.search").unwrap(),
+            scope: sample_scope(),
+            transport: "http".to_string(),
+            command: None,
+            args: vec![],
+            url: Some("https://mcp.example.test/mcp".to_string()),
+            input: json!({"query": "ironclaw"}),
+            max_output_bytes: 4096,
+        })
+        .await
+        .expect("CallToolResult.isError is a protocol rejection, not a transport failure");
+
+    assert_eq!(
+        output
+            .provider_rejection
+            .as_ref()
+            .and_then(|diagnostic| diagnostic.message.as_ref())
+            .map(|message| message.as_str()),
+        Some("Bad credentials; token lacks repo scope")
+    );
+}
+
+#[tokio::test]
+async fn mcp_runtime_reconciles_call_tool_rejection_as_a_real_attempt() {
+    let package = package_from_manifest(MCP_MANIFEST);
+    let client = McpHostHttpClient::new(
+        McpRuntimeHttpAdapter::new(Arc::new(RecordingRuntimeEgress::tool_error())),
+        RecordingEgressPlanner::new(host_http_plan()),
+    );
+    let runtime = McpRuntime::new(McpRuntimeConfig::for_testing(), client);
+    let governor = InMemoryResourceGovernor::new();
+    let scope = sample_scope();
+    let account = ResourceAccount::tenant(scope.tenant_id.clone());
+    governor
+        .set_limit(
+            account.clone(),
+            ResourceLimits::default().set_max_output_bytes(10_000),
+        )
+        .unwrap();
+
+    let error = runtime
+        .execute_extension_json(
+            &GovernorRuntimeBudget::new(&governor),
+            McpExecutionRequest {
+                extension: &package.id,
+                capabilities: &package.capabilities,
+                runtime: &package.manifest.runtime,
+                capability_id: &CapabilityId::new("github-mcp.search").unwrap(),
+                scope,
+                estimate: ResourceEstimate::default().set_output_bytes(10_000),
+                resource_reservation: None,
+                invocation: McpInvocation {
+                    input: json!({"query": "ironclaw"}),
+                },
+            },
+        )
+        .await
+        .expect_err("provider-declared tool rejection must not become success");
+
+    let McpError::ProviderRejected(rejection) = error else {
+        panic!("expected a provider rejection with accounting evidence");
+    };
+    assert_eq!(
+        rejection
+            .diagnostic
+            .message
+            .as_ref()
+            .map(|message| message.as_str()),
+        Some("Bad credentials; token lacks repo scope")
+    );
+    assert_eq!(rejection.receipt.status, ReservationStatus::Reconciled);
+    assert!(rejection.usage.network_egress_bytes > 0);
+    assert_eq!(governor.reserved_for(&account), ResourceTally::default());
+    assert!(governor.usage_for(&account).network_egress_bytes > 0);
+}
+
+#[tokio::test]
 async fn concrete_mcp_http_auth_probe_stops_after_the_initialization_handshake() {
     let egress = RecordingRuntimeEgress::json_rpc();
     let planner = RecordingEgressPlanner::new(host_http_plan());
@@ -417,10 +671,84 @@ async fn concrete_mcp_http_client_maps_upstream_auth_status_to_auth_required() {
         .await
         .expect_err("upstream MCP auth failures must become auth-required errors");
 
-    assert!(matches!(error, McpClientError::AuthRequired));
+    assert!(matches!(error, McpClientError::AuthRequired { .. }));
     let requests = egress.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(json_rpc_method(&requests[0].body), "initialize");
+}
+
+#[tokio::test]
+async fn concrete_mcp_http_client_counts_initialize_before_initialized_auth_failure() {
+    let egress = RecordingRuntimeEgress::initialized_auth_required();
+    let client = McpHostHttpClient::new(
+        McpRuntimeHttpAdapter::new(Arc::new(egress.clone())),
+        StaticMcpHostHttpEgressPlanner::new(host_http_plan()),
+    );
+
+    let error = client
+        .call_tool(McpClientRequest {
+            provider: ExtensionId::new("github-mcp").unwrap(),
+            capability_id: CapabilityId::new("github-mcp.search").unwrap(),
+            scope: sample_scope(),
+            transport: "http".to_string(),
+            command: None,
+            args: vec![],
+            url: Some("https://mcp.example.test/mcp".to_string()),
+            input: json!({"query": "ironclaw"}),
+            max_output_bytes: 4096,
+        })
+        .await
+        .expect_err("initialized auth rejection must fail");
+
+    let McpClientError::AuthRequired { usage } = error else {
+        panic!("expected auth-required attempt usage");
+    };
+    let requests = egress.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        usage.network_egress_bytes,
+        requests
+            .iter()
+            .map(|request| request.body.len() as u64)
+            .sum::<u64>()
+    );
+}
+
+#[tokio::test]
+async fn concrete_mcp_http_client_counts_handshake_before_tool_http_rejection() {
+    let egress = RecordingRuntimeEgress::tool_http_rejected();
+    let client = McpHostHttpClient::new(
+        McpRuntimeHttpAdapter::new(Arc::new(egress.clone())),
+        StaticMcpHostHttpEgressPlanner::new(host_http_plan()),
+    );
+
+    let error = client
+        .call_tool(McpClientRequest {
+            provider: ExtensionId::new("github-mcp").unwrap(),
+            capability_id: CapabilityId::new("github-mcp.search").unwrap(),
+            scope: sample_scope(),
+            transport: "http".to_string(),
+            command: None,
+            args: vec![],
+            url: Some("https://mcp.example.test/mcp".to_string()),
+            input: json!({"query": "ironclaw"}),
+            max_output_bytes: 4096,
+        })
+        .await
+        .expect_err("tool HTTP rejection must fail");
+
+    let McpClientError::ProviderRejected { usage, .. } = error else {
+        panic!("expected provider-rejected attempt usage");
+    };
+    let requests = egress.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        usage.network_egress_bytes,
+        requests
+            .iter()
+            .map(|request| request.body.len() as u64)
+            .sum::<u64>()
+    );
 }
 
 #[tokio::test]
@@ -1154,7 +1482,7 @@ async fn concrete_mcp_http_client_maps_discovery_auth_status_to_auth_required() 
         .await
         .expect_err("upstream MCP discovery auth failures must stay typed");
 
-    assert!(matches!(error, McpClientError::AuthRequired));
+    assert!(matches!(error, McpClientError::AuthRequired { .. }));
 }
 
 #[tokio::test]
@@ -1619,6 +1947,7 @@ async fn mcp_runtime_can_enforce_client_reported_output_size_without_serializing
         output: json!({"small": true}),
         usage: ResourceUsage::default(),
         output_bytes: Some(1_000),
+        provider_rejection: None,
     }));
     let runtime = McpRuntime::new(
         McpRuntimeConfig {
@@ -1664,6 +1993,7 @@ async fn mcp_runtime_rejects_output_when_adapter_under_reports_size() {
         output: json!({"large": "this output exceeds the configured limit"}),
         usage: ResourceUsage::default(),
         output_bytes: Some(1),
+        provider_rejection: None,
     }));
     let runtime = McpRuntime::new(
         McpRuntimeConfig {
@@ -1742,7 +2072,15 @@ impl McpClient for RecordingMcpClient {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecordedResponseMode {
     Json,
+    MixedContent,
+    InvalidToolResult,
+    MalformedContentBlockType(bool),
+    ContentBlocks(usize),
+    LongMultibyteUnknownType,
+    ToolError,
     AuthRequired,
+    InitializedAuthRequired,
+    ToolHttpRejected,
     JsonMissingProtocolVersion,
     DeepOpenApiSchema,
     InvalidToolCatalog,
@@ -1771,9 +2109,73 @@ impl RecordingRuntimeEgress {
         }
     }
 
+    fn mixed_content() -> Self {
+        Self {
+            mode: RecordedResponseMode::MixedContent,
+            protocol_version: "2025-06-18",
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn invalid_tool_result() -> Self {
+        Self {
+            mode: RecordedResponseMode::InvalidToolResult,
+            protocol_version: "2025-06-18",
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn malformed_content_block_type(non_string: bool) -> Self {
+        Self {
+            mode: RecordedResponseMode::MalformedContentBlockType(non_string),
+            protocol_version: "2025-06-18",
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn content_blocks(count: usize) -> Self {
+        Self {
+            mode: RecordedResponseMode::ContentBlocks(count),
+            protocol_version: "2025-06-18",
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn long_multibyte_unknown_type() -> Self {
+        Self {
+            mode: RecordedResponseMode::LongMultibyteUnknownType,
+            protocol_version: "2025-06-18",
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
     fn auth_required() -> Self {
         Self {
             mode: RecordedResponseMode::AuthRequired,
+            protocol_version: "2025-06-18",
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn initialized_auth_required() -> Self {
+        Self {
+            mode: RecordedResponseMode::InitializedAuthRequired,
+            protocol_version: "2025-06-18",
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn tool_http_rejected() -> Self {
+        Self {
+            mode: RecordedResponseMode::ToolHttpRejected,
+            protocol_version: "2025-06-18",
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn tool_error() -> Self {
+        Self {
+            mode: RecordedResponseMode::ToolError,
             protocol_version: "2025-06-18",
             requests: Arc::new(Mutex::new(Vec::new())),
         }
@@ -1840,7 +2242,10 @@ impl RuntimeHttpEgress for RecordingRuntimeEgress {
     ) -> Result<RuntimeHttpEgressResponse, RuntimeHttpEgressError> {
         let method = json_rpc_method(&request.body);
         self.requests.lock().unwrap().push(request.clone());
-        if self.mode == RecordedResponseMode::AuthRequired {
+        if self.mode == RecordedResponseMode::AuthRequired
+            || (self.mode == RecordedResponseMode::InitializedAuthRequired
+                && method == "notifications/initialized")
+        {
             return Ok(RuntimeHttpEgressResponse {
                 status: 401,
                 headers: vec![],
@@ -1868,6 +2273,7 @@ impl RuntimeHttpEgress for RecordingRuntimeEgress {
                     json_rpc_id(&request.body),
                     result,
                     vec![("Mcp-Session-Id".to_string(), "session-123".to_string())],
+                    request.body.len() as u64,
                 ))
             }
             "notifications/initialized" => Ok(RuntimeHttpEgressResponse {
@@ -1880,6 +2286,17 @@ impl RuntimeHttpEgress for RecordingRuntimeEgress {
                 redaction_applied: false,
             }),
             "tools/call" => {
+                if self.mode == RecordedResponseMode::ToolHttpRejected {
+                    return Ok(RuntimeHttpEgressResponse {
+                        status: 422,
+                        headers: vec![],
+                        body: br#"{"error":"validation failed"}"#.to_vec(),
+                        saved_body: None,
+                        request_bytes: request.body.len() as u64,
+                        response_bytes: 29,
+                        redaction_applied: false,
+                    });
+                }
                 let id = json_rpc_id(&request.body);
                 match self.mode {
                     RecordedResponseMode::Json
@@ -1887,17 +2304,129 @@ impl RuntimeHttpEgress for RecordingRuntimeEgress {
                     | RecordedResponseMode::DeepOpenApiSchema
                     | RecordedResponseMode::InvalidToolCatalog
                     | RecordedResponseMode::MixedShapeInvalidCatalog
-                    | RecordedResponseMode::LongToolDescription => Ok(runtime_json_response(
+                    | RecordedResponseMode::LongToolDescription
+                    | RecordedResponseMode::InitializedAuthRequired => Ok(runtime_json_response(
                         id,
                         json!({"content":[{"type":"text","text":"ok"}],"isError":false}),
                         vec![],
+                        request.body.len() as u64,
+                    )),
+                    RecordedResponseMode::ContentBlocks(count) => {
+                        let content = (0..count)
+                            .map(|_| json!({"type":"text","text":"ok"}))
+                            .collect::<Vec<_>>();
+                        Ok(runtime_json_response(
+                            id,
+                            json!({"content": content, "isError": false}),
+                            vec![],
+                            request.body.len() as u64,
+                        ))
+                    }
+                    RecordedResponseMode::MalformedContentBlockType(non_string) => {
+                        let block = if non_string {
+                            json!({"type": 42, "text": "numeric type"})
+                        } else {
+                            json!({"text": "missing type"})
+                        };
+                        Ok(runtime_json_response(
+                            id,
+                            json!({"content": [block], "isError": false}),
+                            vec![],
+                            request.body.len() as u64,
+                        ))
+                    }
+                    RecordedResponseMode::MixedContent => Ok(runtime_json_response(
+                        id,
+                        json!({
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": "readable answer",
+                                    "annotations": {
+                                        "audience": ["assistant"],
+                                        "priority": 0.8,
+                                        "transport": "omit"
+                                    },
+                                    "_meta": {"transport": "omit"}
+                                },
+                                {"type": "image", "mimeType": "image/png", "data": "IMAGE_BASE64_MUST_NOT_SURVIVE"},
+                                {"type": "audio", "mimeType": "audio/wav", "data": "AUDIO_BASE64_MUST_NOT_SURVIVE"},
+                                {
+                                    "type": "resource_link",
+                                    "name": "report",
+                                    "title": "Readable report",
+                                    "uri": "file:///reports/summary.md",
+                                    "description": "Generated summary",
+                                    "mimeType": "text/markdown",
+                                    "size": 42,
+                                    "_meta": {"transport": "omit"}
+                                },
+                                {
+                                    "type": "resource",
+                                    "resource": {
+                                        "uri": "file:///reports/inline.txt",
+                                        "mimeType": "text/plain",
+                                        "text": "embedded readable text",
+                                        "_meta": {"transport": "omit"}
+                                    }
+                                },
+                                {
+                                    "type": "resource",
+                                    "resource": {
+                                        "uri": "file:///reports/inline.pdf",
+                                        "mimeType": "application/pdf",
+                                        "blob": "BLOB_BASE64_MUST_NOT_SURVIVE"
+                                    }
+                                },
+                                {
+                                    "type": "future_content",
+                                    "payload": "UNKNOWN_PAYLOAD_MUST_NOT_SURVIVE"
+                                }
+                            ],
+                            "structuredContent": {"items": [{"id": 7, "title": "semantic JSON"}]},
+                            "isError": false,
+                            "_meta": {"transport": "omit"}
+                        }),
+                        vec![],
+                        request.body.len() as u64,
+                    )),
+                    RecordedResponseMode::LongMultibyteUnknownType => Ok(runtime_json_response(
+                        id,
+                        json!({
+                            "content": [{"type": "界".repeat(100)}],
+                            "isError": false
+                        }),
+                        vec![],
+                        request.body.len() as u64,
                     )),
                     RecordedResponseMode::Sse => Ok(runtime_sse_response(
                         id,
                         json!({"content":[{"type":"text","text":"ok from sse"}],"isError":false}),
+                        request.body.len() as u64,
+                    )),
+                    RecordedResponseMode::InvalidToolResult => Ok(runtime_json_response(
+                        id,
+                        json!({"content": [{"type": "text"}], "isError": false}),
+                        vec![],
+                        request.body.len() as u64,
+                    )),
+                    RecordedResponseMode::ToolError => Ok(runtime_json_response(
+                        id,
+                        json!({
+                            "content": [
+                                {"type": "text", "text": "Bad credentials"},
+                                {"type": "text", "text": "token lacks repo scope"}
+                            ],
+                            "isError": true
+                        }),
+                        vec![],
+                        request.body.len() as u64,
                     )),
                     RecordedResponseMode::AuthRequired => {
                         unreachable!("auth-required mode returns before JSON-RPC method dispatch")
+                    }
+                    RecordedResponseMode::ToolHttpRejected => {
+                        unreachable!("tool rejection returns before JSON-RPC result dispatch")
                     }
                 }
             }
@@ -1924,7 +2453,12 @@ impl RuntimeHttpEgress for RecordingRuntimeEgress {
                             })
                         })
                         .collect::<Vec<_>>();
-                    return Ok(runtime_json_response(id, json!({ "tools": tools }), vec![]));
+                    return Ok(runtime_json_response(
+                        id,
+                        json!({ "tools": tools }),
+                        vec![],
+                        request.body.len() as u64,
+                    ));
                 }
                 if self.mode == RecordedResponseMode::InvalidToolCatalog {
                     return Ok(runtime_json_response(
@@ -1937,6 +2471,7 @@ impl RuntimeHttpEgress for RecordingRuntimeEgress {
                             }]
                         }),
                         vec![],
+                        request.body.len() as u64,
                     ));
                 }
                 if self.mode == RecordedResponseMode::MixedShapeInvalidCatalog {
@@ -1962,6 +2497,7 @@ impl RuntimeHttpEgress for RecordingRuntimeEgress {
                             ]
                         }),
                         vec![],
+                        request.body.len() as u64,
                     ));
                 }
                 let search_description = if self.mode == RecordedResponseMode::LongToolDescription {
@@ -2002,16 +2538,31 @@ impl RuntimeHttpEgress for RecordingRuntimeEgress {
                 });
                 match self.mode {
                     RecordedResponseMode::Json
+                    | RecordedResponseMode::MixedContent
+                    | RecordedResponseMode::InvalidToolResult
+                    | RecordedResponseMode::MalformedContentBlockType(_)
+                    | RecordedResponseMode::LongMultibyteUnknownType
+                    | RecordedResponseMode::ContentBlocks(_)
                     | RecordedResponseMode::JsonMissingProtocolVersion
                     | RecordedResponseMode::DeepOpenApiSchema
                     | RecordedResponseMode::InvalidToolCatalog
                     | RecordedResponseMode::MixedShapeInvalidCatalog
-                    | RecordedResponseMode::LongToolDescription => {
-                        Ok(runtime_json_response(id, result, vec![]))
+                    | RecordedResponseMode::LongToolDescription
+                    | RecordedResponseMode::ToolError => Ok(runtime_json_response(
+                        id,
+                        result,
+                        vec![],
+                        request.body.len() as u64,
+                    )),
+                    RecordedResponseMode::Sse => {
+                        Ok(runtime_sse_response(id, result, request.body.len() as u64))
                     }
-                    RecordedResponseMode::Sse => Ok(runtime_sse_response(id, result)),
                     RecordedResponseMode::AuthRequired => {
                         unreachable!("auth-required mode returns before JSON-RPC method dispatch")
+                    }
+                    RecordedResponseMode::InitializedAuthRequired
+                    | RecordedResponseMode::ToolHttpRejected => {
+                        unreachable!("call-only response mode cannot reach tools/list")
                     }
                 }
             }
@@ -2111,10 +2662,15 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, value)| value.as_str())
 }
 
+/// `request_bytes` is the caller's `request.body.len()` — every other
+/// response variant in this file (401/202/422/500) reports the real
+/// transferred request size, so this success-path helper must match it
+/// rather than silently reporting the request as free.
 fn runtime_json_response(
     id: Option<u64>,
     result: serde_json::Value,
     extra_headers: Vec<(String, String)>,
+    request_bytes: u64,
 ) -> RuntimeHttpEgressResponse {
     let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
     headers.extend(extra_headers);
@@ -2130,12 +2686,16 @@ fn runtime_json_response(
         response_bytes: body.len() as u64,
         body,
         saved_body: None,
-        request_bytes: 0,
+        request_bytes,
         redaction_applied: false,
     }
 }
 
-fn runtime_sse_response(id: Option<u64>, result: serde_json::Value) -> RuntimeHttpEgressResponse {
+fn runtime_sse_response(
+    id: Option<u64>,
+    result: serde_json::Value,
+    request_bytes: u64,
+) -> RuntimeHttpEgressResponse {
     let event = json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -2148,7 +2708,7 @@ fn runtime_sse_response(id: Option<u64>, result: serde_json::Value) -> RuntimeHt
         response_bytes: body.len() as u64,
         body,
         saved_body: None,
-        request_bytes: 0,
+        request_bytes,
         redaction_applied: false,
     }
 }
@@ -2190,6 +2750,7 @@ impl RuntimeHttpEgress for ScopedSessionRuntimeEgress {
                     "Mcp-Session-Id".to_string(),
                     format!("session-{}", request.scope.user_id.as_str()),
                 )],
+                request.body.len() as u64,
             )),
             "notifications/initialized" => Ok(RuntimeHttpEgressResponse {
                 status: 202,
@@ -2204,6 +2765,7 @@ impl RuntimeHttpEgress for ScopedSessionRuntimeEgress {
                 json_rpc_id(&request.body),
                 json!({"content":[{"type":"text","text":"ok"}],"isError":false}),
                 vec![],
+                request.body.len() as u64,
             )),
             other => panic!("unexpected MCP JSON-RPC method {other}"),
         }
@@ -2244,6 +2806,7 @@ impl RuntimeHttpEgress for RotatingSessionRuntimeEgress {
                     "serverInfo": {"name": "mock-mcp", "version": "1.0.0"}
                 }),
                 vec![("Mcp-Session-Id".to_string(), "session-initial".to_string())],
+                request.body.len() as u64,
             )),
             "notifications/initialized" => Ok(RuntimeHttpEgressResponse {
                 status: 202,
@@ -2258,6 +2821,7 @@ impl RuntimeHttpEgress for RotatingSessionRuntimeEgress {
                 json_rpc_id(&request.body),
                 json!({"content":[{"type":"text","text":"ok"}],"isError":false}),
                 vec![],
+                request.body.len() as u64,
             )),
             other => panic!("unexpected MCP JSON-RPC method {other}"),
         }
@@ -2285,6 +2849,7 @@ impl RuntimeHttpEgress for InvalidSessionRuntimeEgress {
                 "Mcp-Session-Id".to_string(),
                 "bad\r\nInjected: yes".to_string(),
             )],
+            request.body.len() as u64,
         ))
     }
 }
@@ -2307,6 +2872,7 @@ impl RuntimeHttpEgress for MissingIdRuntimeEgress {
                     "serverInfo": {"name": "mock-mcp", "version": "1.0.0"}
                 }),
                 vec![],
+                request.body.len() as u64,
             )),
             "notifications/initialized" => Ok(RuntimeHttpEgressResponse {
                 status: 202,
@@ -2321,6 +2887,7 @@ impl RuntimeHttpEgress for MissingIdRuntimeEgress {
                 None,
                 json!({"content":[{"type":"text","text":"missing id"}],"isError":false}),
                 vec![],
+                request.body.len() as u64,
             )),
             other => panic!("unexpected MCP JSON-RPC method {other}"),
         }
@@ -2380,6 +2947,7 @@ impl RuntimeHttpEgress for ErrorSessionRuntimeEgress {
                         "serverInfo": {"name": "mock-mcp", "version": "1.0.0"}
                     }),
                     vec![("Mcp-Session-Id".to_string(), "session-good".to_string())],
+                    request.body.len() as u64,
                 ))
             }
             "notifications/initialized" => Ok(RuntimeHttpEgressResponse {
@@ -2395,6 +2963,7 @@ impl RuntimeHttpEgress for ErrorSessionRuntimeEgress {
                 json_rpc_id(&request.body),
                 json!({"content":[{"type":"text","text":"ok"}],"isError":false}),
                 vec![],
+                request.body.len() as u64,
             )),
             other => panic!("unexpected MCP JSON-RPC method {other}"),
         }

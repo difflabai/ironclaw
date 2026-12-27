@@ -1,22 +1,12 @@
 //! Internal per-tenant CA for the sandbox egress proxy (W5 — design doc
 //! `docs/internal/plans/2026-07-26-sandbox-credential-firewall-design.md` §4).
 //!
-//! Generates a root key/cert pair **in memory only**, at construction, and
-//! signs short-lived leaf certificates for hosts the credential firewall
-//! (W6) intercepts. The root private key never touches disk, is never
-//! serialized anywhere this module returns to a caller, and is never part
-//! of anything mounted into a container — only
-//! [`SandboxCertificateAuthority::root_certificate_pem`] (the public trust
-//! anchor) is meant to reach the container filesystem, as a read-only
-//! bind mount (W5's remaining trust-distribution work, see the design
-//! doc's `update-ca-certificates` note). This is the same "secret material
-//! never enters the container, in any form, even transiently" invariant
-//! the rest of the credential firewall enforces, applied to the CA itself.
-//!
-//! **W6 is the consumer, not built yet.** Nothing in this crate calls
-//! [`SandboxCertificateAuthority`] today; the proxy's TLS termination for
-//! bound hosts will call [`SandboxCertificateAuthority::issue_leaf_for_host`]
-//! per intercepted CONNECT, per the design doc's D1/W6 gating.
+//! Generates a root key/cert pair in memory at construction and signs
+//! short-lived leaf certificates for the older host-mediated credential
+//! firewall path. The public root certificate can be installed in an
+//! untrusted user container. Managed egress may serialize the root key only
+//! into its proxy-private material directory so the trusted proxy can issue
+//! leaves; the key is never exposed to the user container or logs.
 
 use std::{
     collections::HashMap,
@@ -28,6 +18,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
+use secrecy::SecretString;
 use time::{Duration as CertValidityDuration, OffsetDateTime};
 
 use ironclaw_host_api::process::RuntimeProcessError;
@@ -113,11 +104,9 @@ struct CachedLeaf {
 }
 
 /// In-memory root CA plus a bounded, TTL-scoped cache of per-host leaf
-/// certificates. See the module doc for the "root key never leaves the
-/// host" invariant this type exists to uphold: the root signing key lives
-/// only in the private `issuer` field below, and no method on this type
-/// returns it.
-#[allow(dead_code)] // consumed by W6; not wired yet
+/// certificates. The root signing key stays private to this module; callers
+/// can export only the public root certificate.
+#[allow(dead_code)] // consumed by the older host-mediated credential-firewall path
 pub(crate) struct SandboxCertificateAuthority {
     root_cert_pem: String,
     issuer: Issuer<'static, KeyPair>,
@@ -147,12 +136,10 @@ impl std::fmt::Debug for SandboxCertificateAuthority {
 }
 
 impl SandboxCertificateAuthority {
-    /// Generates a fresh root key + self-signed CA certificate **in
-    /// memory** and returns a CA ready to issue leaf certs, using the
-    /// production leaf TTL and cache bound. The root private key lives
-    /// only in this process's memory for the lifetime of the returned
-    /// value — it is never written to disk, never serialized, and never
-    /// handed to a caller.
+    /// Generates a fresh root key + self-signed CA certificate in memory and
+    /// returns a CA ready to issue leaf certs. The root private key remains in
+    /// process memory except while an in-memory archive is uploaded directly
+    /// to a trusted proxy sidecar.
     #[allow(dead_code)] // consumed by W6; not wired yet
     pub(crate) fn generate() -> Result<Self, RuntimeProcessError> {
         Self::generate_with(DEFAULT_LEAF_TTL, DEFAULT_MAX_CACHE_ENTRIES)
@@ -203,14 +190,18 @@ impl SandboxCertificateAuthority {
         })
     }
 
-    /// The CA's public trust anchor — the only artifact of this CA meant
-    /// to reach a container (read-only bind-mount + `SSL_CERT_FILE` and
-    /// friends is W5's remaining trust-distribution work). Contains no
-    /// private key material; see this module's
-    /// `root_certificate_pem_never_contains_key_material` test.
-    #[allow(dead_code)] // consumed by W6; not wired yet
+    /// The CA's public trust anchor. Managed egress binds this file read-only
+    /// into the user container and points common TLS clients at it.
     pub(crate) fn root_certificate_pem(&self) -> &str {
         &self.root_cert_pem
+    }
+
+    /// The signing key consumed only by the trusted proxy sidecar.
+    ///
+    /// Wrapping the serialized value keeps debug output redacted and zeroizes
+    /// the allocation when the caller finishes writing its private material.
+    pub(crate) fn proxy_private_key_pem(&self) -> SecretString {
+        SecretString::new(self.issuer.key().serialize_pem().into_boxed_str())
     }
 
     /// Returns a leaf certificate for `host`: a live cached one if present,

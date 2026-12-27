@@ -23,9 +23,11 @@ use serde::{Deserialize, Serialize};
 use self::nearai_tool_message_flattening::flatten_tool_messages;
 use crate::config::NearAiConfig;
 use crate::error::LlmError;
+use crate::models::{DiscoveredModel, ModelModality};
 use crate::provider::{
     ChatMessage, CompletionRequest, CompletionResponse, CompletionStreamSink, FinishReason,
     LlmProvider, Role, ToolCall, ToolCompletionRequest, ToolCompletionResponse,
+    openai_json_schema_response_format, prompt_cache_key_from_metadata,
 };
 use crate::tool_args::parse_tool_call_args_allow_trailing_lossy;
 
@@ -46,18 +48,59 @@ pub struct ModelInfo {
     pub provider: Option<String>,
 }
 
-/// Parse a NEAR AI `/models` response body into [`ModelInfo`] entries.
+/// Parse a NEAR AI `/models` response body into provider-neutral catalog entries.
 ///
 /// Accepts `{models: [...]}`, `{data: [...]}`, or a bare `[...]` array, and
 /// tolerates the various field names different deployments emit. Returns an
 /// empty vec when no recognizable entries are found.
-fn parse_nearai_models(response_text: &str) -> Vec<ModelInfo> {
+fn parse_nearai_models(response_text: &str) -> Vec<DiscoveredModel> {
+    fn deserialize_modalities_lossy<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value {
+            serde_json::Value::Array(values) => values
+                .into_iter()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect(),
+            _ => Vec::new(),
+        })
+    }
+
     #[derive(Deserialize)]
     struct ModelMetadataInner {
         #[serde(default)]
         name: Option<String>,
         #[serde(default, alias = "modelName", alias = "model_name")]
         model_name: Option<String>,
+    }
+
+    #[derive(Default, Deserialize)]
+    struct ModelArchitecture {
+        #[serde(
+            default,
+            alias = "inputModalities",
+            deserialize_with = "deserialize_modalities_lossy"
+        )]
+        input_modalities: Vec<String>,
+        #[serde(
+            default,
+            alias = "outputModalities",
+            deserialize_with = "deserialize_modalities_lossy"
+        )]
+        output_modalities: Vec<String>,
+    }
+
+    fn deserialize_architecture_lossy<'de, D>(
+        deserializer: D,
+    ) -> Result<ModelArchitecture, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        // silent-ok: malformed optional display metadata must not hide routable model IDs.
+        Ok(serde_json::from_value(value).unwrap_or_default())
     }
 
     #[derive(Deserialize)]
@@ -74,6 +117,20 @@ fn parse_nearai_models(response_text: &str) -> Vec<ModelInfo> {
         model_id: Option<String>,
         #[serde(default)]
         metadata: Option<ModelMetadataInner>,
+        #[serde(
+            default,
+            alias = "inputModalities",
+            deserialize_with = "deserialize_modalities_lossy"
+        )]
+        input_modalities: Vec<String>,
+        #[serde(
+            default,
+            alias = "outputModalities",
+            deserialize_with = "deserialize_modalities_lossy"
+        )]
+        output_modalities: Vec<String>,
+        #[serde(default, deserialize_with = "deserialize_architecture_lossy")]
+        architecture: ModelArchitecture,
     }
 
     impl ModelEntry {
@@ -103,6 +160,32 @@ fn parse_nearai_models(response_text: &str) -> Vec<ModelInfo> {
                 .or_else(|| self.metadata.as_ref().and_then(|m| clean(&m.model_name)))
                 .or_else(|| self.metadata.as_ref().and_then(|m| clean(&m.name)))
         }
+
+        fn modalities(&self) -> (Vec<ModelModality>, Vec<ModelModality>) {
+            fn normalize(values: &[String]) -> Vec<ModelModality> {
+                let mut modalities = Vec::new();
+                for value in values {
+                    if let Some(modality) = ModelModality::from_provider_value(value)
+                        && !modalities.contains(&modality)
+                    {
+                        modalities.push(modality);
+                    }
+                }
+                modalities
+            }
+
+            let input = if self.input_modalities.is_empty() {
+                &self.architecture.input_modalities
+            } else {
+                &self.input_modalities
+            };
+            let output = if self.output_modalities.is_empty() {
+                &self.architecture.output_modalities
+            } else {
+                &self.output_modalities
+            };
+            (normalize(input), normalize(output))
+        }
     }
 
     #[derive(Deserialize)]
@@ -124,9 +207,13 @@ fn parse_nearai_models(response_text: &str) -> Vec<ModelInfo> {
             entries
                 .into_iter()
                 .filter_map(|e| {
-                    e.resolve_id().map(|name| ModelInfo {
-                        name,
-                        provider: None,
+                    e.resolve_id().map(|id| {
+                        let (input_modalities, output_modalities) = e.modalities();
+                        DiscoveredModel {
+                            id,
+                            input_modalities,
+                            output_modalities,
+                        }
                     })
                 })
                 .collect()
@@ -298,6 +385,14 @@ impl NearAiChatProvider {
     /// Returns true if using API key auth, false if session token auth.
     fn uses_api_key(&self) -> bool {
         self.config.api_key.is_some()
+    }
+
+    /// Resolve the derived prompt-cache-key value for this request's
+    /// metadata, unless an operator listed `"prompt_cache_key"` in
+    /// `config.unsupported_params` to suppress it (e.g. a NEAR AI-compatible
+    /// deployment that 400s on unknown fields).
+    fn prompt_cache_key(&self, metadata: &HashMap<String, String>) -> Option<String> {
+        prompt_cache_key_from_metadata(&self.config.unsupported_params, metadata)
     }
 
     /// Resolve the Bearer token for the current auth mode.
@@ -492,12 +587,21 @@ impl NearAiChatProvider {
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
             .json(body);
-        let response = tokio::time::timeout(self.stream_idle_timeout, request.send())
+        // One deadline covers both response headers and the first semantic
+        // model progress. Empty SSE frames and usage-only chunks must not
+        // extend this initial wait.
+        let mut progress_deadline = tokio::time::Instant::now()
+            .checked_add(self.stream_idle_timeout)
+            .ok_or_else(|| LlmError::RequestFailed {
+                provider: "nearai_chat".to_string(),
+                reason: "stream progress deadline overflowed".to_string(),
+            })?;
+        let response = tokio::time::timeout_at(progress_deadline, request.send())
             .await
             .map_err(|_| LlmError::RequestFailed {
                 provider: "nearai_chat".to_string(),
                 reason: format!(
-                    "timed out waiting {}s for streaming response headers",
+                    "stream was idle for {} seconds before streaming response headers",
                     self.stream_idle_timeout.as_secs()
                 ),
             })?
@@ -512,10 +616,19 @@ impl NearAiChatProvider {
             response.headers().get("retry-after"),
         );
         if !status.is_success() {
-            let response_text = response.text().await.map_err(|e| LlmError::RequestFailed {
-                provider: "nearai_chat".to_string(),
-                reason: format!("Failed to read response body: {}", e),
-            })?;
+            let response_text = tokio::time::timeout_at(progress_deadline, response.text())
+                .await
+                .map_err(|_| LlmError::RequestFailed {
+                    provider: "nearai_chat".to_string(),
+                    reason: format!(
+                        "stream was idle for {} seconds while reading error response body",
+                        self.stream_idle_timeout.as_secs()
+                    ),
+                })?
+                .map_err(|e| LlmError::RequestFailed {
+                    provider: "nearai_chat".to_string(),
+                    reason: format!("Failed to read response body: {}", e),
+                })?;
             let status_code = status.as_u16();
             if status_code == 401 && !self.uses_api_key() {
                 let lower = response_text.to_lowercase();
@@ -556,7 +669,7 @@ impl NearAiChatProvider {
         let mut tool_calls: HashMap<usize, NearAiStreamingToolCallState> = HashMap::new();
 
         loop {
-            let next_event = tokio::time::timeout(self.stream_idle_timeout, stream.next())
+            let next_event = tokio::time::timeout_at(progress_deadline, stream.next())
                 .await
                 .map_err(|_| LlmError::RequestFailed {
                     provider: "nearai_chat".to_string(),
@@ -597,6 +710,7 @@ impl NearAiChatProvider {
                         ironclaw_common::truncate_for_preview(data, 512)
                     ),
                 })?;
+            let mut semantic_progress = false;
             if let Some(usage) = chunk.usage.as_ref() {
                 let (input_tokens, output_tokens) = parse_usage(Some(usage));
                 parsed.input_tokens = input_tokens;
@@ -606,37 +720,57 @@ impl NearAiChatProvider {
                     .min(input_tokens);
             }
             for choice in chunk.choices {
-                if let Some(reason) = choice.finish_reason.as_deref() {
+                if let Some(reason) = choice
+                    .finish_reason
+                    .as_deref()
+                    .filter(|reason| !reason.trim().is_empty())
+                {
                     stream_completed = true;
+                    semantic_progress = true;
                     parsed.finish_reason = map_finish_reason(reason);
                 }
                 if let Some(delta) = choice.delta.content.filter(|s| !s.is_empty()) {
+                    semantic_progress = true;
                     parsed.content.push_str(&delta);
                     sink.text_delta(delta).await;
                 }
                 if let Some(reasoning_delta) = choice
                     .delta
                     .reasoning_content
-                    .or(choice.delta.reasoning)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
+                    .or(choice.delta.reasoning.filter(|s| !s.trim().is_empty()))
                 {
+                    semantic_progress = true;
                     parsed.reasoning.push_str(&reasoning_delta);
                 }
                 for tool_delta in choice.delta.tool_calls.unwrap_or_default() {
                     let state = tool_calls.entry(tool_delta.index).or_default();
                     if let Some(id) = tool_delta.id.filter(|s| !s.is_empty()) {
+                        semantic_progress = true;
                         state.id = id;
                     }
                     if let Some(function) = tool_delta.function {
                         if let Some(name) = function.name.filter(|s| !s.is_empty()) {
+                            semantic_progress = true;
                             state.name = name;
                         }
                         if let Some(arguments) = function.arguments {
                             state.arguments_delta_seen = true;
+                            if !arguments.is_empty() {
+                                semantic_progress = true;
+                            }
                             state.arguments.push_str(&arguments);
                         }
                     }
                 }
+            }
+            if semantic_progress {
+                progress_deadline = tokio::time::Instant::now()
+                    .checked_add(self.stream_idle_timeout)
+                    .ok_or_else(|| LlmError::RequestFailed {
+                        provider: "nearai_chat".to_string(),
+                        reason: "stream progress deadline overflowed".to_string(),
+                    })?;
             }
         }
 
@@ -663,20 +797,32 @@ impl NearAiChatProvider {
     /// Handles session renewal on 401 (same pattern as `send_request`).
     /// Supports multiple response formats: `{models: [...]}`, `{data: [...]}`, and plain array.
     pub async fn list_models_full(&self) -> Result<Vec<ModelInfo>, LlmError> {
-        match self.list_models_inner().await {
+        Ok(self
+            .list_model_catalog_full()
+            .await?
+            .into_iter()
+            .map(|model| ModelInfo {
+                name: model.id,
+                provider: None,
+            })
+            .collect())
+    }
+
+    async fn list_model_catalog_full(&self) -> Result<Vec<DiscoveredModel>, LlmError> {
+        match self.list_model_catalog_inner().await {
             Ok(models) => Ok(models),
             Err(LlmError::SessionExpired { .. })
                 if !is_public_nearai_model_catalog(&self.config.base_url)
                     && !self.uses_api_key() =>
             {
                 self.session.handle_auth_failure().await?;
-                self.list_models_inner().await
+                self.list_model_catalog_inner().await
             }
             Err(e) => Err(e),
         }
     }
 
-    async fn list_models_inner(&self) -> Result<Vec<ModelInfo>, LlmError> {
+    async fn list_model_catalog_inner(&self) -> Result<Vec<DiscoveredModel>, LlmError> {
         let url = self.api_url("models");
         let requires_auth = !is_public_nearai_model_catalog(&self.config.base_url);
 
@@ -760,10 +906,12 @@ impl LlmProvider for NearAiChatProvider {
             temperature: req.temperature,
             max_tokens: req.max_tokens,
             stop: req.stop_sequences,
+            response_format: req.response_format.map(openai_json_schema_response_format),
             tools: None,
             tool_choice: None,
             stream: false,
             stream_options: None,
+            prompt_cache_key: self.prompt_cache_key(&req.metadata),
         };
 
         let response: ChatCompletionResponse = self.send_request(&request).await?;
@@ -837,12 +985,14 @@ impl LlmProvider for NearAiChatProvider {
             temperature: req.temperature,
             max_tokens: req.max_tokens,
             stop: req.stop_sequences,
+            response_format: req.response_format.map(openai_json_schema_response_format),
             tools: None,
             tool_choice: None,
             stream: true,
             stream_options: Some(ChatCompletionStreamOptions {
                 include_usage: true,
             }),
+            prompt_cache_key: self.prompt_cache_key(&req.metadata),
         };
 
         let response = self.send_streaming_request(&request, sink).await?;
@@ -892,15 +1042,19 @@ impl LlmProvider for NearAiChatProvider {
             messages
         };
 
-        let request = build_chat_completion_request(
+        let mut request = build_chat_completion_request(
             model,
             messages,
             req.tools,
             req.temperature,
             req.max_tokens,
             req.stop_sequences,
-            req.tool_choice,
+            ChatCompletionOutputOptions {
+                response_format: req.response_format,
+                tool_choice: req.tool_choice,
+            },
         );
+        request.prompt_cache_key = self.prompt_cache_key(&req.metadata);
 
         let response: ChatCompletionResponse = self.send_request(&request).await?;
 
@@ -1011,12 +1165,16 @@ impl LlmProvider for NearAiChatProvider {
             req.temperature,
             req.max_tokens,
             req.stop_sequences,
-            req.tool_choice,
+            ChatCompletionOutputOptions {
+                response_format: req.response_format,
+                tool_choice: req.tool_choice,
+            },
         );
         request.stream = true;
         request.stream_options = Some(ChatCompletionStreamOptions {
             include_usage: true,
         });
+        request.prompt_cache_key = self.prompt_cache_key(&req.metadata);
 
         let response = self.send_streaming_request(&request, sink).await?;
         let provider_reasoning =
@@ -1081,6 +1239,10 @@ impl LlmProvider for NearAiChatProvider {
         Ok(models.into_iter().map(|m| m.name).collect())
     }
 
+    async fn list_model_catalog(&self) -> Result<Vec<DiscoveredModel>, LlmError> {
+        self.list_model_catalog_full().await
+    }
+
     fn active_model_name(&self) -> String {
         match self.active_model.read() {
             Ok(guard) => guard.clone(),
@@ -1118,13 +1280,23 @@ struct ChatCompletionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     stop: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<Vec<ChatCompletionTool>>,
+    response_format: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tool_choice: Option<String>,
+    tools: Option<Vec<ChatCompletionTool>>,
+    /// `"auto"`/`"required"`/`"none"` serialize as bare strings; a named
+    /// tool serializes as the OpenAI object form
+    /// `{"type":"function","function":{"name":…}}` — a bare tool-name string
+    /// is rejected by OpenAI-compatible chat servers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "is_false")]
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<ChatCompletionStreamOptions>,
+    /// Stable per-conversation routing key for NEAR AI's OpenAI-compatible
+    /// prompt cache (`crate::provider::PROMPT_CACHE_KEY_METADATA`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1347,7 +1519,7 @@ impl From<ChatMessage> for ChatCompletionMessage {
     fn from(msg: ChatMessage) -> Self {
         let role = match msg.role {
             Role::System => "system",
-            Role::User => "user",
+            Role::User | Role::HostReminder => "user",
             Role::Assistant => "assistant",
             Role::Tool => "tool",
         };
@@ -1438,10 +1610,21 @@ fn build_chat_completion_request(
     temperature: Option<f32>,
     max_tokens: Option<u32>,
     stop: Option<Vec<String>>,
-    tool_choice: Option<String>,
+    output: ChatCompletionOutputOptions,
 ) -> ChatCompletionRequest {
     let tools: Vec<ChatCompletionTool> = tools.into_iter().map(convert_tool_definition).collect();
     let has_tools = !tools.is_empty();
+    let tool_choice = if has_tools {
+        output.tool_choice.map(|tc| match tc.as_str() {
+            "auto" | "required" | "none" => serde_json::Value::String(tc),
+            specific => serde_json::json!({
+                "type": "function",
+                "function": {"name": specific}
+            }),
+        })
+    } else {
+        None
+    };
 
     ChatCompletionRequest {
         model,
@@ -1449,11 +1632,22 @@ fn build_chat_completion_request(
         temperature,
         max_tokens,
         stop,
+        response_format: output
+            .response_format
+            .map(openai_json_schema_response_format),
         tools: if has_tools { Some(tools) } else { None },
-        tool_choice: if has_tools { tool_choice } else { None },
+        tool_choice,
         stream: false,
         stream_options: None,
+        // Set by the caller (`complete_with_tools`/`complete_with_tools_streaming`)
+        // from request metadata — this helper has no metadata/gate access.
+        prompt_cache_key: None,
     }
+}
+
+struct ChatCompletionOutputOptions {
+    response_format: Option<crate::provider::CompletionResponseFormat>,
+    tool_choice: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1732,9 +1926,73 @@ mod tests {
         ]}"#;
         let models: Vec<_> = parse_nearai_models(body)
             .into_iter()
-            .map(|m| m.name)
+            .map(|m| m.id)
             .collect();
         assert_eq!(models, ["deepseek-ai/DeepSeek-V4-Flash", "qwen/Qwen3-30B"]);
+    }
+
+    #[test]
+    fn parse_models_preserves_top_level_modalities() {
+        let body = r#"{"data":[{
+            "id":"openai/gpt-5-image",
+            "input_modalities":["text","image","unknown"],
+            "output_modalities":["text","image"]
+        }]}"#;
+
+        let models = parse_nearai_models(body);
+
+        assert_eq!(models.len(), 1);
+        assert_eq!(
+            models[0].input_modalities,
+            [
+                crate::models::ModelModality::Text,
+                crate::models::ModelModality::Image,
+            ]
+        );
+        assert_eq!(
+            models[0].output_modalities,
+            [
+                crate::models::ModelModality::Text,
+                crate::models::ModelModality::Image,
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_models_preserves_nested_architecture_modalities() {
+        let body = r#"[{
+            "id":"google/gemini",
+            "architecture": {
+                "inputModalities":["text","image","audio","video"],
+                "outputModalities":["text"]
+            }
+        }]"#;
+
+        let models = parse_nearai_models(body);
+
+        assert_eq!(models.len(), 1);
+        assert_eq!(
+            models[0].input_modalities,
+            [
+                crate::models::ModelModality::Text,
+                crate::models::ModelModality::Image,
+                crate::models::ModelModality::Audio,
+                crate::models::ModelModality::Video,
+            ]
+        );
+        assert_eq!(
+            models[0].output_modalities,
+            [crate::models::ModelModality::Text]
+        );
+    }
+
+    #[test]
+    fn parse_models_defaults_missing_modalities_to_empty() {
+        let models = parse_nearai_models(r#"[{"id":"legacy/model"}]"#);
+
+        assert_eq!(models.len(), 1);
+        assert!(models[0].input_modalities.is_empty());
+        assert!(models[0].output_modalities.is_empty());
     }
 
     #[test]
@@ -1744,7 +2002,7 @@ mod tests {
         let body = r#"[{"name":"gpt-4o"},{"model":"o3-mini"}]"#;
         let models: Vec<_> = parse_nearai_models(body)
             .into_iter()
-            .map(|m| m.name)
+            .map(|m| m.id)
             .collect();
         assert_eq!(models, ["gpt-4o", "o3-mini"]);
     }
@@ -1757,7 +2015,7 @@ mod tests {
         ]}"#;
         let models: Vec<_> = parse_nearai_models(body)
             .into_iter()
-            .map(|m| m.name)
+            .map(|m| m.id)
             .collect();
         // Blank `id` falls through to `name`; second entry uses `model`.
         assert_eq!(models, ["only-display", "meta/Llama-4"]);
@@ -1769,7 +2027,7 @@ mod tests {
         let body = r#"[{"model_id":"vendor/x"},{"modelId":"vendor/y"}]"#;
         let models: Vec<_> = parse_nearai_models(body)
             .into_iter()
-            .map(|m| m.name)
+            .map(|m| m.id)
             .collect();
         assert_eq!(models, ["vendor/x", "vendor/y"]);
     }
@@ -1781,7 +2039,7 @@ mod tests {
         let body = r#"[{"model_name":"qwen-turbo"},{"modelName":"glm-5"}]"#;
         let models: Vec<_> = parse_nearai_models(body)
             .into_iter()
-            .map(|m| m.name)
+            .map(|m| m.id)
             .collect();
         assert_eq!(models, ["qwen-turbo", "glm-5"]);
     }
@@ -1796,7 +2054,7 @@ mod tests {
         ]"#;
         let models: Vec<_> = parse_nearai_models(body)
             .into_iter()
-            .map(|m| m.name)
+            .map(|m| m.id)
             .collect();
         assert_eq!(models, ["meta-model", "meta-display"]);
     }
@@ -1843,6 +2101,13 @@ mod tests {
     }
 
     fn test_nearai_config(base_url: &str) -> NearAiConfig {
+        test_nearai_config_with_unsupported_params(base_url, Vec::new())
+    }
+
+    fn test_nearai_config_with_unsupported_params(
+        base_url: &str,
+        unsupported_params: Vec<String>,
+    ) -> NearAiConfig {
         NearAiConfig {
             model: "test-model".to_string(),
             base_url: base_url.to_string(),
@@ -1858,6 +2123,7 @@ mod tests {
             failover_cooldown_secs: 300,
             failover_cooldown_threshold: 3,
             smart_routing_cascade: true,
+            unsupported_params,
         }
     }
 
@@ -1866,7 +2132,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn private_model_discovery_uses_session_authentication() {
+    async fn private_model_discovery_authenticates_and_tolerates_malformed_capabilities() {
         use tokio::net::TcpListener;
         use tokio::sync::oneshot;
 
@@ -1884,7 +2150,20 @@ mod tests {
                     }
                     write_http_json_response(
                         &mut socket,
-                        serde_json::json!({ "data": [{ "id": "nearai/test-model" }] }),
+                        serde_json::json!({
+                            "data": [
+                                {
+                                    "id": "nearai/malformed-capabilities",
+                                    "input_modalities": ["text", 7, null],
+                                    "output_modalities": null,
+                                    "architecture": null
+                                },
+                                {
+                                    "id": "nearai/valid",
+                                    "architecture": { "input_modalities": ["image"] }
+                                }
+                            ]
+                        }),
                     )
                     .await;
                     break;
@@ -1906,12 +2185,16 @@ mod tests {
         let provider = NearAiChatProvider::new(config, session).expect("provider");
 
         let models = provider
-            .list_models_full()
+            .list_model_catalog_full()
             .await
             .expect("private model discovery should use the session token");
 
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].name, "nearai/test-model");
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "nearai/malformed-capabilities");
+        assert_eq!(models[0].input_modalities, [ModelModality::Text]);
+        assert!(models[0].output_modalities.is_empty());
+        assert_eq!(models[1].id, "nearai/valid");
+        assert_eq!(models[1].input_modalities, [ModelModality::Image]);
         let headers = headers_rx.await.expect("models request headers");
         assert!(
             headers
@@ -2221,28 +2504,31 @@ data: [DONE]
                 )
                 .await
                 .expect("write first event");
-            sleep(Duration::from_millis(600)).await;
+            socket.flush().await.expect("flush first event");
+            sleep(Duration::from_millis(1_600)).await;
             socket
                 .write_all(
                     b"data: {\"choices\":[{\"delta\":{\"content\":\" two\"},\"finish_reason\":null}]}\n\n",
                 )
                 .await
                 .expect("write second event");
-            sleep(Duration::from_millis(600)).await;
+            socket.flush().await.expect("flush second event");
+            sleep(Duration::from_millis(1_600)).await;
             socket
                 .write_all(
                     b"data: {\"choices\":[{\"delta\":{\"content\":\" three\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
                 )
                 .await
                 .expect("write terminal events");
+            socket.flush().await.expect("flush terminal events");
         });
 
         let provider =
-            NearAiChatProvider::new_with_timeout(test_nearai_config(&base_url), test_session(), 1)
+            NearAiChatProvider::new_with_timeout(test_nearai_config(&base_url), test_session(), 3)
                 .expect("provider");
-        let (delta_tx, _delta_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel();
         let response = timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(8),
             provider.complete_streaming(
                 CompletionRequest::new(vec![ChatMessage::user("count")]),
                 Arc::new(RecordingCompletionStreamSink { sender: delta_tx }),
@@ -2254,6 +2540,288 @@ data: [DONE]
 
         server_task.await.expect("server task");
         assert_eq!(response.content, "one two three");
+        let observed_deltas: Vec<String> =
+            std::iter::from_fn(|| delta_rx.try_recv().ok()).collect();
+        assert_eq!(
+            observed_deltas,
+            vec!["one", " two", " three"],
+            "semantic deltas must arrive in SSE order"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_streaming_times_out_while_reading_non_success_body() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+        use tokio::time::{Duration, timeout};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (release_tx, release_rx) = oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = accept_chat_request(&listener).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\ncontent-length: 64\r\nconnection: keep-alive\r\n\r\nupstream unavailable",
+                )
+                .await
+                .expect("write error response headers");
+            socket.flush().await.expect("flush error response");
+            let _ = release_rx.await;
+        });
+
+        let provider =
+            NearAiChatProvider::new_with_timeout(test_nearai_config(&base_url), test_session(), 2)
+                .expect("provider");
+        let (delta_tx, _delta_rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = timeout(
+            Duration::from_secs(5),
+            provider.complete_streaming(
+                CompletionRequest::new(vec![ChatMessage::user("wait")]),
+                Arc::new(RecordingCompletionStreamSink { sender: delta_tx }),
+            ),
+        )
+        .await
+        .expect("provider should enforce the streaming deadline for error bodies");
+
+        let _ = release_tx.send(());
+        server_task.await.expect("server task");
+
+        match result {
+            Err(LlmError::RequestFailed { provider, reason }) => {
+                assert_eq!(provider, "nearai_chat");
+                assert!(
+                    reason.contains("error response body"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected error-body timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_streaming_uses_nonempty_reasoning_fallback() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = accept_chat_request(&listener).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"   \",\"reasoning\":\"fallback reasoning\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )
+                .await
+                .expect("write reasoning response");
+        });
+
+        let provider = NearAiChatProvider::new(test_nearai_config(&base_url), test_session())
+            .expect("provider");
+        let (delta_tx, _delta_rx) = tokio::sync::mpsc::unbounded_channel();
+        let response = provider
+            .complete_streaming(
+                CompletionRequest::new(vec![ChatMessage::user("answer")]),
+                Arc::new(RecordingCompletionStreamSink { sender: delta_tx }),
+            )
+            .await
+            .expect("streaming completion");
+
+        server_task.await.expect("server task");
+        assert_eq!(response.reasoning.as_deref(), Some("fallback reasoning"));
+        assert_eq!(response.content, "fallback reasoning");
+    }
+
+    async fn assert_streaming_times_out_before_late_content(
+        idle_timeout_secs: u64,
+        outer_timeout_secs: u64,
+        events_before_late_content: usize,
+        steps: Vec<(std::time::Duration, &'static [u8])>,
+        expected_deltas: &[&str],
+    ) {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+        use tokio::time::{Duration, sleep, timeout};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (prefix_sent_tx, prefix_sent_rx) = oneshot::channel();
+        let mut prefix_sent_tx = Some(prefix_sent_tx);
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = accept_chat_request(&listener).await;
+            for (index, (delay, bytes)) in steps.into_iter().enumerate() {
+                sleep(delay).await;
+                if socket.write_all(bytes).await.is_err() {
+                    return;
+                }
+                socket.flush().await.expect("flush SSE event");
+                if index + 1 == events_before_late_content
+                    && let Some(prefix_sent_tx) = prefix_sent_tx.take()
+                {
+                    let _ = prefix_sent_tx.send(());
+                }
+            }
+        });
+
+        let provider = NearAiChatProvider::new_with_timeout(
+            test_nearai_config(&base_url),
+            test_session(),
+            idle_timeout_secs,
+        )
+        .expect("provider");
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel();
+        let completion_task = tokio::spawn(async move {
+            provider
+                .complete_streaming(
+                    CompletionRequest::new(vec![ChatMessage::user("wait")]),
+                    Arc::new(RecordingCompletionStreamSink { sender: delta_tx }),
+                )
+                .await
+        });
+        timeout(Duration::from_secs(idle_timeout_secs), prefix_sent_rx)
+            .await
+            .expect("SSE event prefix should be sent before the deadline")
+            .expect("server should signal the SSE event prefix");
+        let result = timeout(Duration::from_secs(outer_timeout_secs), completion_task)
+            .await
+            .expect("provider must enforce its own first-content timeout")
+            .expect("streaming completion task should not panic");
+
+        server_task.await.expect("server task");
+        let observed_deltas: Vec<String> =
+            std::iter::from_fn(|| delta_rx.try_recv().ok()).collect();
+        assert_eq!(observed_deltas, expected_deltas);
+        match result {
+            Err(LlmError::RequestFailed { provider, reason }) => {
+                assert_eq!(provider, "nearai_chat");
+                assert!(reason.contains("idle"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected first-content timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_streaming_empty_events_do_not_extend_time_to_first_content() {
+        use tokio::time::Duration;
+
+        assert_streaming_times_out_before_late_content(
+            3,
+            8,
+            4,
+            vec![
+                (
+                    Duration::ZERO,
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n",
+                ),
+                (Duration::from_millis(650), b"data:\n\n"),
+                (Duration::from_millis(650), b"data:\n\n"),
+                (Duration::from_millis(650), b"data:\n\n"),
+                (
+                    Duration::from_millis(1_800),
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ),
+            ],
+            &[],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn complete_streaming_uses_one_deadline_for_headers_and_first_content() {
+        use tokio::time::Duration;
+
+        assert_streaming_times_out_before_late_content(
+            3,
+            8,
+            1,
+            vec![
+                (
+                    Duration::from_millis(1_000),
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n",
+                ),
+                (
+                    Duration::from_millis(2_800),
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ),
+            ],
+            &[],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn complete_streaming_empty_and_usage_events_do_not_extend_idle_after_progress() {
+        use tokio::time::Duration;
+
+        assert_streaming_times_out_before_late_content(
+            3,
+            8,
+            3,
+            vec![
+                (
+                    Duration::ZERO,
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
+                ),
+                (
+                    Duration::from_millis(1_000),
+                    b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n",
+                ),
+                (Duration::from_millis(1_000), b"data:\n\n"),
+                (
+                    Duration::from_millis(1_800),
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ),
+            ],
+            &["partial"],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn complete_streaming_reasoning_and_tool_fragments_rearm_idle_deadline() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio::time::{Duration, sleep, timeout};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = accept_chat_request(&listener).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"},\"finish_reason\":null}]}\n\n",
+                )
+                .await
+                .expect("write reasoning progress");
+            for event in [
+                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_search\"}]},\"finish_reason\":null}]}\n\n".as_slice(),
+                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"search\"}}]},\"finish_reason\":null}]}\n\n".as_slice(),
+                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"query\\\":\\\"near ai\\\"}\"}}]},\"finish_reason\":null}]}\n\n".as_slice(),
+                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n".as_slice(),
+            ] {
+                sleep(Duration::from_millis(1_250)).await;
+                socket.write_all(event).await.expect("write model progress");
+                socket.flush().await.expect("flush model progress");
+            }
+        });
+
+        let provider =
+            NearAiChatProvider::new_with_timeout(test_nearai_config(&base_url), test_session(), 3)
+                .expect("provider");
+        let response = timeout(
+            Duration::from_secs(10),
+            complete_search_tool_streaming(provider),
+        )
+        .await
+        .expect("semantic progress must keep the stream alive")
+        .expect("streaming tool response");
+
+        server_task.await.expect("server task");
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].name, "search");
+        assert_eq!(response.finish_reason, FinishReason::ToolUse);
     }
 
     #[tokio::test]
@@ -3056,6 +3624,167 @@ data: [DONE]
         assert!(
             !serialized.contains("Tool result from echo"),
             "default NEAR AI provider must not flatten tool results into user text"
+        );
+    }
+
+    /// Spawn a capture server for a single `/v1/chat/completions` POST and
+    /// return a provider pointed at it plus the captured raw request body,
+    /// mirroring `complete_with_tools_sends_standard_tool_results_by_default`'s
+    /// capture-server pattern above.
+    async fn nearai_completion_capture_provider(
+        unsupported_params: Vec<String>,
+    ) -> (NearAiChatProvider, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let mut tx = Some(tx);
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let (headers, body) = read_http_request_body(&mut socket).await;
+                if headers.starts_with("POST /v1/chat/completions ") {
+                    if let Some(tx) = tx.take() {
+                        tx.send(body).expect("send captured request");
+                    }
+                    write_http_json_response(
+                        &mut socket,
+                        serde_json::json!({
+                            "id": "chatcmpl-test",
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "observed"
+                                },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 10, "completion_tokens": 2 }
+                        }),
+                    )
+                    .await;
+                    break;
+                }
+                write_http_json_response(&mut socket, serde_json::json!({ "models": [] })).await;
+            }
+        });
+
+        let provider = NearAiChatProvider::new(
+            test_nearai_config_with_unsupported_params(&base_url, unsupported_params),
+            test_session(),
+        )
+        .expect("provider");
+        (provider, rx)
+    }
+
+    /// With `PROMPT_CACHE_KEY_METADATA` present in the request metadata, the
+    /// serialized body carries a top-level `prompt_cache_key` with that
+    /// exact value.
+    #[tokio::test]
+    async fn complete_sends_prompt_cache_key_when_metadata_present() {
+        let (provider, rx) = nearai_completion_capture_provider(Vec::new()).await;
+
+        let mut request = CompletionRequest::new(vec![ChatMessage::user("hello")]);
+        request.metadata.insert(
+            crate::provider::PROMPT_CACHE_KEY_METADATA.to_string(),
+            "thread-cache-key-abc".to_string(),
+        );
+        provider.complete(request).await.expect("completion");
+
+        let body: serde_json::Value =
+            serde_json::from_str(&rx.await.expect("captured request body")).unwrap();
+        assert_eq!(body["prompt_cache_key"], "thread-cache-key-abc");
+    }
+
+    /// The four public completion entry points build distinct request values;
+    /// keep the shared cache key pinned across plain/tool and buffered/native
+    /// streaming calls so a future builder cannot silently omit it.
+    #[tokio::test]
+    async fn every_completion_method_sends_prompt_cache_key() {
+        for method in 0..4 {
+            let (provider, rx) = nearai_completion_capture_provider(Vec::new()).await;
+            let mut completion = CompletionRequest::new(vec![ChatMessage::user("hello")]);
+            completion.metadata.insert(
+                crate::provider::PROMPT_CACHE_KEY_METADATA.to_string(),
+                "thread-cache-key-all-methods".to_string(),
+            );
+            let mut tool_completion = ToolCompletionRequest::new(
+                vec![ChatMessage::user("search")],
+                vec![search_tool_definition()],
+            );
+            tool_completion.metadata = completion.metadata.clone();
+            let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+            let sink = Arc::new(RecordingCompletionStreamSink { sender });
+
+            match method {
+                0 => {
+                    provider.complete(completion).await.expect("completion");
+                }
+                1 => {
+                    provider
+                        .complete_with_tools(tool_completion)
+                        .await
+                        .expect("tool completion");
+                }
+                2 => {
+                    let _ = provider.complete_streaming(completion, sink).await;
+                }
+                3 => {
+                    let _ = provider
+                        .complete_with_tools_streaming(tool_completion, sink)
+                        .await;
+                }
+                _ => unreachable!("four completion methods"),
+            }
+
+            let body: serde_json::Value =
+                serde_json::from_str(&rx.await.expect("captured request body")).unwrap();
+            assert_eq!(
+                body["prompt_cache_key"], "thread-cache-key-all-methods",
+                "completion method {method} must carry the shared cache key",
+            );
+        }
+    }
+
+    /// Absent metadata must not synthesize the field.
+    #[tokio::test]
+    async fn complete_omits_prompt_cache_key_when_metadata_absent() {
+        let (provider, rx) = nearai_completion_capture_provider(Vec::new()).await;
+
+        let request = CompletionRequest::new(vec![ChatMessage::user("hello")]);
+        provider.complete(request).await.expect("completion");
+
+        let body: serde_json::Value =
+            serde_json::from_str(&rx.await.expect("captured request body")).unwrap();
+        assert!(
+            body.get("prompt_cache_key").is_none(),
+            "no prompt_cache_key may be emitted when no metadata was supplied: {body}"
+        );
+    }
+
+    /// The kill switch: listing `"prompt_cache_key"` in the config's
+    /// `unsupported_params` suppresses the field even though metadata
+    /// carries a value.
+    #[tokio::test]
+    async fn complete_omits_prompt_cache_key_when_in_unsupported_params() {
+        let (provider, rx) =
+            nearai_completion_capture_provider(vec!["prompt_cache_key".to_string()]).await;
+
+        let mut request = CompletionRequest::new(vec![ChatMessage::user("hello")]);
+        request.metadata.insert(
+            crate::provider::PROMPT_CACHE_KEY_METADATA.to_string(),
+            "thread-cache-key-abc".to_string(),
+        );
+        provider.complete(request).await.expect("completion");
+
+        let body: serde_json::Value =
+            serde_json::from_str(&rx.await.expect("captured request body")).unwrap();
+        assert!(
+            body.get("prompt_cache_key").is_none(),
+            "unsupported_params must suppress prompt_cache_key: {body}"
         );
     }
 
@@ -3868,7 +4597,10 @@ data: [DONE]
             Some(0.2),
             Some(16),
             None,
-            Some("auto".to_string()),
+            ChatCompletionOutputOptions {
+                response_format: None,
+                tool_choice: Some("auto".to_string()),
+            },
         );
 
         let tools = request.tools.expect("tools present");
@@ -3934,10 +4666,12 @@ data: [DONE]
             temperature: None,
             max_tokens: None,
             stop: None,
+            response_format: None,
             tools: None,
             tool_choice: None,
             stream: false,
             stream_options: None,
+            prompt_cache_key: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["model"], "gpt-4o");
@@ -3958,6 +4692,7 @@ data: [DONE]
             temperature: Some(0.7),
             max_tokens: Some(1024),
             stop: None,
+            response_format: None,
             tools: Some(vec![ChatCompletionTool {
                 tool_type: "function".to_string(),
                 function: ChatCompletionFunction {
@@ -3971,9 +4706,10 @@ data: [DONE]
                     })),
                 },
             }]),
-            tool_choice: Some("auto".to_string()),
+            tool_choice: Some(serde_json::Value::String("auto".to_string())),
             stream: false,
             stream_options: None,
+            prompt_cache_key: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         // f32 precision: 0.7f32 serializes as 0.699999988... in JSON
@@ -3990,6 +4726,61 @@ data: [DONE]
     }
 
     #[test]
+    fn test_request_serialization_with_native_response_schema() {
+        let schema = crate::provider::JsonSchemaResponseFormat::strict(
+            "suggestions",
+            serde_json::json!({"type": "object", "properties": {"items": {"type": "array"}}}),
+        );
+        let request = build_chat_completion_request(
+            "gpt-4o".to_string(),
+            vec![ChatMessage::user("Return suggestions").into()],
+            vec![],
+            None,
+            None,
+            None,
+            ChatCompletionOutputOptions {
+                response_format: Some(crate::provider::CompletionResponseFormat::JsonSchema(
+                    schema,
+                )),
+                tool_choice: None,
+            },
+        );
+        let json = serde_json::to_value(request).expect("serialize request");
+        assert_eq!(
+            json["response_format"],
+            serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "suggestions",
+                    "strict": true,
+                    "schema": {"type": "object", "properties": {"items": {"type": "array"}}}
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn test_request_serialization_preserves_native_json_object_mode() {
+        let request = build_chat_completion_request(
+            "gpt-4o".to_string(),
+            vec![ChatMessage::user("Return an object").into()],
+            vec![],
+            None,
+            None,
+            None,
+            ChatCompletionOutputOptions {
+                response_format: Some(crate::provider::CompletionResponseFormat::JsonObject),
+                tool_choice: None,
+            },
+        );
+        let json = serde_json::to_value(request).expect("serialize request");
+        assert_eq!(
+            json["response_format"],
+            serde_json::json!({"type": "json_object"})
+        );
+    }
+
+    #[test]
     fn test_request_omits_tool_choice_without_tools() {
         let request = build_chat_completion_request(
             "gpt-4o".to_string(),
@@ -3998,7 +4789,10 @@ data: [DONE]
             None,
             None,
             None,
-            Some("auto".to_string()),
+            ChatCompletionOutputOptions {
+                response_format: None,
+                tool_choice: Some("auto".to_string()),
+            },
         );
 
         let json = serde_json::to_value(&request).unwrap();
@@ -4006,6 +4800,57 @@ data: [DONE]
         assert!(
             json.get("tool_choice").is_none(),
             "tool_choice is invalid without tools on OpenAI-compatible chat APIs"
+        );
+    }
+
+    #[test]
+    fn test_request_encodes_named_tool_choice_as_the_openai_object_form() {
+        let request = build_chat_completion_request(
+            "gpt-4o".to_string(),
+            vec![ChatMessage::user("finish").into()],
+            vec![crate::provider::ToolDefinition {
+                name: "builtin__structured_result".to_string(),
+                description: "record the result".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            }],
+            None,
+            None,
+            None,
+            ChatCompletionOutputOptions {
+                response_format: None,
+                tool_choice: Some("builtin__structured_result".to_string()),
+            },
+        );
+
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json["tool_choice"],
+            serde_json::json!({
+                "type": "function",
+                "function": {"name": "builtin__structured_result"}
+            }),
+            "a bare tool-name string is rejected by OpenAI-compatible chat servers"
+        );
+        assert_eq!(
+            serde_json::to_value(build_chat_completion_request(
+                "gpt-4o".to_string(),
+                vec![ChatMessage::user("finish").into()],
+                vec![crate::provider::ToolDefinition {
+                    name: "lookup".to_string(),
+                    description: "lookup".to_string(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }],
+                None,
+                None,
+                None,
+                ChatCompletionOutputOptions {
+                    response_format: None,
+                    tool_choice: Some("required".to_string()),
+                },
+            ))
+            .unwrap()["tool_choice"],
+            serde_json::json!("required"),
+            "mode strings stay bare strings"
         );
     }
 
@@ -4482,20 +5327,14 @@ data: [DONE]
         );
     }
 
-    /// Verify the default request timeout sits below the Reborn runner lease
-    /// (90 s) so the HTTP layer fails a hung request before the lease
-    /// reclaims the runner.
+    /// The default request budget must leave room for the shared connection
+    /// handshake cap; streaming then applies it as a progress/idle budget.
     #[test]
-    fn default_request_timeout_below_runner_lease() {
-        // Runner lease is 90 s (DEFAULT_RUNNER_LEASE_TTL_SECONDS in ironclaw_turns).
-        // ironclaw_llm must not depend on ironclaw_turns, so the bound is
-        // tested here by constant; the turns crate owns the invariant test on
-        // its own side.
+    fn default_request_timeout_exceeds_connect_timeout() {
         const {
             assert!(
-                crate::config::DEFAULT_REQUEST_TIMEOUT_SECS < 90,
-                "DEFAULT_REQUEST_TIMEOUT_SECS must be below the Reborn runner lease \
-                 (90 s) so the HTTP layer times out first",
+                crate::config::CONNECT_TIMEOUT_SECS < crate::config::DEFAULT_REQUEST_TIMEOUT_SECS,
+                "the request budget must exceed the connection timeout",
             );
         }
     }

@@ -40,6 +40,7 @@ from playwright.async_api import expect
 from helpers import REBORN_V2_AUTH_TOKEN, SEL_V2, capture_native_dialogs
 from reborn_webui_harness import (
     USER_ID,
+    client_action_id,
     create_thread as _create_thread,
     install_fake_v2_event_stream,
     open_reborn_v2_page,
@@ -1235,6 +1236,126 @@ async def test_reborn_v2_light_theme_semantic_colors_have_readable_contrast(
             ).to_be_visible(timeout=15000)
 
 
+async def test_reborn_v2_extension_configure_uses_shared_form_and_feedback(
+    reborn_v2_server,
+    reborn_v2_browser,
+):
+    """Manual extension setup uses shared controls with readable feedback."""
+    package_ref = {"kind": "extension", "id": "github"}
+    headers = reborn_bearer_headers()
+
+    async with httpx.AsyncClient(headers=headers) as client:
+        installed = await client.get(
+            f"{reborn_v2_server}/api/webchat/v2/extensions",
+            timeout=15,
+        )
+        installed.raise_for_status()
+        if any(
+            item.get("package_ref") == package_ref
+            for item in installed.json().get("extensions", [])
+        ):
+            removed = await client.post(
+                f"{reborn_v2_server}/api/webchat/v2/extensions/github/remove",
+                json={"client_action_id": client_action_id()},
+                timeout=15,
+            )
+            removed.raise_for_status()
+
+        install = await client.post(
+            f"{reborn_v2_server}/api/webchat/v2/extensions/install",
+            json={
+                "package_ref": package_ref,
+                "client_action_id": client_action_id(),
+            },
+            timeout=15,
+        )
+        install.raise_for_status()
+
+    context = await reborn_v2_browser.new_context(
+        viewport={"width": 1280, "height": 800}
+    )
+    await context.add_init_script(
+        "localStorage.setItem('ironclaw:v2-theme', 'light')"
+    )
+    page = await context.new_page()
+    try:
+        await page.goto(
+            f"{reborn_v2_server}/extensions/tools"
+            f"?token={REBORN_V2_AUTH_TOKEN}"
+        )
+        await expect(page.locator(SEL_V2["theme_root"])).to_have_attribute(
+            "data-theme", "light"
+        )
+        github_card = page.locator(
+            SEL_V2["extension_card_for"].format(id="github")
+        )
+        await expect(github_card).to_be_visible(timeout=15000)
+        configure = github_card.locator(SEL_V2["extension_primary_action"])
+        await expect(configure).to_be_visible(timeout=15000)
+        await configure.click()
+
+        dialog = page.get_by_role(
+            "dialog",
+            name=SEL_V2["extension_configure_dialog_name_for"].format(
+                name="GitHub"
+            ),
+        )
+        await expect(dialog).to_be_visible(timeout=5000)
+        credential = dialog.get_by_label("github credential", exact=True)
+        await expect(credential).to_be_visible()
+        assert await credential.get_attribute("type") == "password"
+        input_metrics = await credential.evaluate(
+            """element => {
+              const style = getComputedStyle(element);
+              return {
+                borderRadius: style.borderRadius,
+                height: element.getBoundingClientRect().height,
+              };
+            }"""
+        )
+        assert input_metrics == {"borderRadius": "10px", "height": 36}
+
+        setup_notice = dialog.locator(SEL_V2["extension_setup_notice"])
+        await expect(setup_notice).to_be_visible()
+        await _assert_readable(
+            setup_notice,
+            "light-theme extension setup notice",
+        )
+
+        placeholder_credential = f"e2e-placeholder-{uuid.uuid4().hex}"
+        await credential.fill(placeholder_credential)
+        await dialog.get_by_role(
+            "button", name=SEL_V2["extension_dialog_save_name"], exact=True
+        ).click()
+        await expect(dialog).to_be_hidden(timeout=15000)
+
+        more_actions = github_card.get_by_role(
+            "button", name=SEL_V2["extension_more_actions_name"], exact=True
+        )
+        await expect(more_actions).to_be_visible(timeout=15000)
+        await more_actions.click()
+        await page.get_by_role(
+            "menuitem", name=SEL_V2["extension_reconfigure_name"], exact=True
+        ).click()
+
+        await expect(dialog).to_be_visible(timeout=5000)
+        success_notices = dialog.locator(SEL_V2["extension_configured_notice"])
+        assert await success_notices.count() >= 1
+        await _assert_readable(
+            success_notices.first,
+            "light-theme extension configured notice",
+        )
+    finally:
+        await context.close()
+        async with httpx.AsyncClient(headers=headers) as client:
+            removed = await client.post(
+                f"{reborn_v2_server}/api/webchat/v2/extensions/github/remove",
+                json={"client_action_id": client_action_id()},
+                timeout=15,
+            )
+            removed.raise_for_status()
+
+
 async def test_reborn_v2_appearance_theme_selection_persists(reborn_v2_page):
     """Appearance controls preserve the live theme across SPA navigation and reloads."""
     origin = await reborn_v2_page.evaluate("location.origin")
@@ -1410,11 +1531,12 @@ async def test_reborn_v2_settings_import_rejects_unsupported_payloads(
                 "buffer": json.dumps({"settings": settings}).encode(),
             }
         )
-        status = reborn_v2_page.get_by_role("status").filter(
+        error_notice = reborn_v2_page.get_by_role("alert").filter(
             has_text="No supported settings found in the selected file"
         )
-        await expect(status).to_have_count(1)
-        await expect(status).to_have_text(
+        await expect(error_notice).to_have_count(1)
+        await expect(error_notice).to_have_attribute("data-tone", "danger")
+        await expect(error_notice).to_have_text(
             "No supported settings found in the selected file"
         )
         await expect(
@@ -1566,6 +1688,191 @@ async def _publish_model_selection_policy(
     )
 
 
+async def test_reborn_v2_model_capability_tags_persist_after_policy_reload(
+    reborn_v2_server,
+    reborn_v2_browser,
+):
+    """Fetched NEAR AI capability tags survive policy save and a page reload."""
+    text_model = "nearai/text-model"
+    vision_model = "nearai/vision-model"
+    unselected_model = "nearai/unselected-model"
+    discovered_entries = [
+        {
+            "id": text_model,
+            "input_modalities": ["text"],
+            "output_modalities": ["text"],
+        },
+        {
+            "id": vision_model,
+            "input_modalities": ["text", "image"],
+            "output_modalities": ["text", "image"],
+        },
+        {
+            "id": unselected_model,
+            "input_modalities": ["text"],
+            "output_modalities": ["text"],
+        },
+    ]
+    policy = {
+        "provider_id": "nearai",
+        "workspace_default": text_model,
+        "allowed_models": [text_model],
+        "model_entries": [discovered_entries[0]],
+    }
+    saved_requests = []
+
+    def user_catalog() -> dict:
+        return {
+            "selection_enabled": True,
+            "workspace_default": policy["workspace_default"],
+            "models": policy["allowed_models"],
+            "model_entries": policy["model_entries"],
+        }
+
+    async def fulfill_json(route, body: dict) -> None:
+        await route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(body),
+        )
+
+    async def handle_llm_api(route) -> None:
+        request = route.request
+        path = urlparse(request.url).path
+        if path.endswith("/llm/providers") and request.method == "GET":
+            await fulfill_json(
+                route,
+                {
+                    "providers": [
+                        {
+                            "id": "nearai",
+                            "description": "NEAR AI",
+                            "adapter": "nearai",
+                            "default_model": text_model,
+                            "base_url": "https://api.near.ai/v1",
+                            "builtin": True,
+                            "active": True,
+                            "active_model": text_model,
+                            "api_key_required": False,
+                            "accepts_api_key": True,
+                            "api_key_set": True,
+                            "can_list_models": True,
+                        }
+                    ],
+                    "active": {"provider_id": "nearai", "model": text_model},
+                    "user_model_policy": policy,
+                },
+            )
+            return
+        if path.endswith("/llm/list-models") and request.method == "POST":
+            await fulfill_json(
+                route,
+                {
+                    "ok": True,
+                    "models": [text_model, vision_model, unselected_model],
+                    "model_entries": discovered_entries,
+                    "message": None,
+                },
+            )
+            return
+        if path.endswith("/llm/model-policy") and request.method == "PUT":
+            payload = request.post_data_json
+            saved_requests.append(payload)
+            policy.update(
+                {
+                    "workspace_default": payload["workspace_default"],
+                    "allowed_models": payload["allowed_models"],
+                    "model_entries": payload["model_entries"],
+                }
+            )
+            await fulfill_json(route, user_catalog())
+            return
+        if path.endswith("/llm/models") and request.method == "GET":
+            await fulfill_json(route, user_catalog())
+            return
+        if path.endswith("/llm/model-preference") and request.method == "GET":
+            await fulfill_json(route, {"model": None})
+            return
+        await route.continue_()
+
+    context = await reborn_v2_browser.new_context(
+        viewport={"width": 1280, "height": 900}
+    )
+    try:
+        await context.route("**/api/webchat/v2/llm/**", handle_llm_api)
+        page = await context.new_page()
+        await page.goto(
+            f"{reborn_v2_server}/settings/inference?token={REBORN_V2_AUTH_TOKEN}"
+        )
+        editor = page.locator(SEL_V2["settings_model_policy_editor"])
+        await expect(editor).to_be_visible(timeout=15000)
+
+        await editor.get_by_role("button", name="Fetch models").click()
+        vision_checkbox = page.locator(
+            "[data-testid='settings-model-policy-model-nearai-vision-model']"
+        )
+        await expect(vision_checkbox).to_be_visible()
+        vision_row = vision_checkbox.locator("xpath=..")
+        await expect(vision_row.locator("[data-capability='text']")).to_have_attribute(
+            "title", "Text"
+        )
+        await expect(
+            vision_row.locator("[data-capability='image-input']")
+        ).to_have_attribute("title", "Image input")
+        await expect(
+            vision_row.locator("[data-capability='image-output']")
+        ).to_have_attribute("title", "Image output")
+        await vision_checkbox.check()
+
+        await page.locator(SEL_V2["settings_model_policy_save"]).click()
+        await expect(page.locator(SEL_V2["settings_model_policy_status"])).to_contain_text(
+            "Model selection enabled", timeout=15000
+        )
+        assert len(saved_requests) == 1
+        assert saved_requests[0]["allowed_models"] == [text_model, vision_model]
+        assert [entry["id"] for entry in saved_requests[0]["model_entries"]] == [
+            text_model,
+            vision_model,
+        ]
+
+        await page.reload()
+        editor = page.locator(SEL_V2["settings_model_policy_editor"])
+        await expect(editor).to_be_visible(timeout=15000)
+        persisted_vision_row = page.locator(
+            "[data-testid='settings-model-policy-model-nearai-vision-model']"
+        ).locator("xpath=..")
+        await expect(
+            persisted_vision_row.locator("[data-capability='image-input']")
+        ).to_have_attribute("title", "Image input")
+        await expect(
+            persisted_vision_row.locator("[data-capability='image-output']")
+        ).to_have_attribute("title", "Image output")
+
+        selector = page.locator(SEL_V2["settings_model_selector"])
+        await expect(
+            selector.get_by_role("combobox").locator("[data-capability='text']")
+        ).to_have_attribute("title", "Text")
+        await selector.get_by_role("combobox").click()
+        vision_option = page.get_by_role("option").filter(has_text=vision_model)
+        await expect(
+            vision_option.locator("[data-capability='image-input']")
+        ).to_have_attribute("title", "Image input")
+        await expect(
+            vision_option.locator("[data-capability='image-output']")
+        ).to_have_attribute("title", "Image output")
+
+        await page.keyboard.press("Escape")
+        backend_summary = page.get_by_text("Backend", exact=True).locator("xpath=..")
+        active_summary = backend_summary.locator("xpath=following-sibling::div[1]")
+        await expect(active_summary).to_contain_text(text_model)
+        await expect(
+            active_summary.locator("[data-capability='text']")
+        ).to_have_attribute("title", "Text")
+        assert await page.locator(SEL_V2["model_capability_badges"]).count() >= 4
+    finally:
+        await context.close()
+
+
 async def _create_model_preference_member(
     operator,
     cleanup,
@@ -1612,11 +1919,11 @@ async def _choose_model_preference(
     await expect(page.get_by_role("button", name="Add provider")).to_have_count(0)
     await expect(page.locator(SEL_V2["settings_model_policy_editor"])).to_have_count(0)
     selector = page.locator(SEL_V2["settings_model_selector"])
-    button = selector.get_by_role("button")
-    await expect(button).to_be_enabled(timeout=15000)
-    await button.click()
+    combobox = selector.get_by_role("combobox")
+    await expect(combobox).to_be_enabled(timeout=15000)
+    await combobox.click()
     await page.get_by_role("option", name=selected_model, exact=True).click()
-    await expect(button).to_contain_text(selected_model)
+    await expect(combobox).to_contain_text(selected_model)
     description = page.get_by_text(
         "Used for future messages in all conversations.", exact=True
     )
@@ -1665,11 +1972,11 @@ async def _assert_model_preference_permissions(
         "/settings/inference",
         SEL_V2["settings_model_selector"],
     )
-    button = default_page.locator(SEL_V2["settings_model_selector"]).get_by_role(
-        "button"
+    combobox = default_page.locator(SEL_V2["settings_model_selector"]).get_by_role(
+        "combobox"
     )
-    await expect(button).to_contain_text("mock-model")
-    await expect(button).not_to_contain_text(selected_model)
+    await expect(combobox).to_contain_text("mock-model")
+    await expect(combobox).not_to_contain_text(selected_model)
 
 
 async def _send_model_preference_turn(
@@ -1800,7 +2107,9 @@ async def test_reborn_v2_settings_model_preference_reaches_provider(
             SEL_V2["settings_model_selector"],
         )
         await expect(
-            selected_page.locator(SEL_V2["settings_model_selector"]).get_by_role("button")
+            selected_page.locator(SEL_V2["settings_model_selector"]).get_by_role(
+                "combobox"
+            )
         ).to_contain_text(selected_model)
 
 
@@ -2230,6 +2539,130 @@ async def test_reborn_v2_automation_action_error_toast_is_safe_dismissible_and_c
         ]
     finally:
         release_retry.set()
+
+
+async def test_reborn_v2_automation_run_now_respects_active_fire_and_scheduler(
+    reborn_v2_server, reborn_v2_page
+):
+    """Run now fires the selected automation and disables unsafe repeats."""
+    runnable_id = "11111111-2222-3333-4444-555555555555"
+    active_id = "22222222-3333-4444-5555-666666666666"
+    scheduler_enabled = True
+    runnable_active = False
+    run_requests: list[str] = []
+    request_started = asyncio.Event()
+    release_response = asyncio.Event()
+
+    def automation(
+        automation_id: str,
+        name: str,
+        *,
+        has_active_fire: bool,
+        has_running_run: bool = False,
+    ) -> dict:
+        return {
+            "automation_id": automation_id,
+            "name": name,
+            "source": {
+                "type": "schedule",
+                "cron": "0 9 * * *",
+                "timezone": "UTC",
+            },
+            "state": "scheduled",
+            "next_run_at": "2026-07-18T09:00:00Z",
+            "has_active_fire": has_active_fire,
+            "recent_runs": (
+                [
+                    {
+                        "run_id": "33333333-4444-5555-6666-777777777777",
+                        "status": "running",
+                        "fire_slot": "2026-07-17T09:00:00Z",
+                        "source": "manual",
+                    }
+                ]
+                if has_running_run
+                else []
+            ),
+        }
+
+    async def handle_automations(route) -> None:
+        nonlocal runnable_active, scheduler_enabled
+        path = urlparse(route.request.url).path
+        if route.request.method == "GET":
+            await route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "scheduler_enabled": scheduler_enabled,
+                        "automations": [
+                            automation(
+                                runnable_id,
+                                "Runnable automation",
+                                has_active_fire=False,
+                                has_running_run=runnable_active,
+                            ),
+                            automation(
+                                active_id,
+                                "Already running",
+                                has_active_fire=True,
+                            ),
+                        ],
+                    }
+                ),
+            )
+            return
+
+        run_requests.append(path)
+        request_started.set()
+        await release_response.wait()
+        runnable_active = True
+        await route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"updated": True}),
+        )
+
+    page = reborn_v2_page
+    await page.route("**/api/webchat/v2/automations**", handle_automations)
+    runnable_button = page.locator(
+        SEL_V2["automation_run_now_for"].format(id=runnable_id)
+    )
+    active_button = page.locator(
+        SEL_V2["automation_run_now_for"].format(id=active_id)
+    )
+
+    await page.goto(f"{reborn_v2_server}/automations?token={REBORN_V2_AUTH_TOKEN}")
+    await expect(runnable_button).to_be_enabled(timeout=15000)
+
+    await page.locator(
+        SEL_V2["automation_name_button_for"].format(id=active_id)
+    ).click()
+    await expect(active_button).to_be_disabled()
+
+    await page.locator(
+        SEL_V2["automation_name_button_for"].format(id=runnable_id)
+    ).click()
+    click_task = asyncio.create_task(runnable_button.click())
+    try:
+        await asyncio.wait_for(request_started.wait(), timeout=10)
+        await expect(runnable_button).to_be_disabled()
+        await runnable_button.click(force=True)
+        assert run_requests == [f"/api/webchat/v2/automations/{runnable_id}/run"]
+    finally:
+        release_response.set()
+    await click_task
+
+    await expect(runnable_button).to_be_disabled(timeout=10000)
+    assert run_requests == [f"/api/webchat/v2/automations/{runnable_id}/run"]
+
+    runnable_active = False
+    scheduler_enabled = False
+    await page.reload()
+    await page.locator(
+        SEL_V2["automation_name_button_for"].format(id=runnable_id)
+    ).click()
+    await expect(runnable_button).to_be_disabled(timeout=10000)
 
 
 async def test_reborn_v2_automation_failed_run_actions_are_clickable(
@@ -2998,6 +3431,39 @@ async def test_reborn_v2_desktop_sidebar_can_collapse_and_persist(reborn_v2_page
     )
 
 
+async def test_reborn_v2_expandable_sidebar_sections_can_collapse(reborn_v2_page):
+    """Active expandable navigation sections can be closed and reopened."""
+    origin = await reborn_v2_page.evaluate("location.origin")
+    sidebar = reborn_v2_page.locator(SEL_V2["sidebar"])
+
+    for section_id, path in (
+        ("extensions", "/extensions/registry"),
+        ("settings", "/settings/inference"),
+        ("admin", "/admin/users"),
+    ):
+        await reborn_v2_page.goto(f"{origin}{path}?token={REBORN_V2_AUTH_TOKEN}")
+        parent = sidebar.get_by_test_id(
+            SEL_V2["sidebar_nav_for"].format(id=section_id)
+        )
+        panel_id = await parent.get_attribute("aria-controls")
+        assert panel_id is not None
+        children = sidebar.locator(f"#{panel_id}").get_by_role("link")
+
+        await expect(parent).to_be_visible(timeout=15000)
+        await expect(parent).to_have_attribute("aria-expanded", "true")
+        await expect(children.first).to_be_visible()
+
+        before_collapse_url = reborn_v2_page.url
+        await parent.click()
+        assert reborn_v2_page.url == before_collapse_url
+        await expect(parent).to_have_attribute("aria-expanded", "false")
+        await expect(children).to_have_count(0)
+
+        await parent.click()
+        await expect(parent).to_have_attribute("aria-expanded", "true")
+        await expect(children.first).to_be_visible()
+
+
 async def test_reborn_v2_messages_omit_identity_labels(reborn_v2_page):
     """User and assistant messages render content without persistent identity labels."""
     composer = reborn_v2_page.locator(SEL_V2["chat_composer"])
@@ -3173,7 +3639,7 @@ async def test_reborn_v2_logs_page_passes_scope_to_api_and_renders_context(
     ).to_contain_text("run-ui")
 
     level_filter = reborn_v2_page.locator(SEL_V2["logs_level_filter"])
-    level_trigger = level_filter.get_by_role("button")
+    level_trigger = level_filter.get_by_role("combobox")
     await expect(level_trigger).to_have_attribute("aria-haspopup", "listbox")
     await expect(level_filter.locator("select")).to_have_count(0)
     await reborn_v2_page.locator(SEL_V2["logs_target_filter"]).fill("ironclaw::ui")

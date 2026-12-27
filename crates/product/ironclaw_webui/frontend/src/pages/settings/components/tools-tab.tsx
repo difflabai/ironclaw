@@ -1,13 +1,26 @@
-import { Icon } from "../../../design-system/icons";
 import { Badge } from "../../../design-system/badge";
 import { Card } from "../../../design-system/card";
-import { SelectMenu } from "../../../design-system/select-menu";
+import { Icon } from "../../../design-system/icons";
+import { InlineNotice } from "../../../design-system/inline-notice";
+import { Skeleton } from "../../../design-system/skeleton";
+import {
+  SelectMenu,
+  type SelectMenuOption,
+} from "../../../design-system/select-menu";
 import { Switch } from "../../../design-system/switch";
 import { useT } from "../../../lib/i18n";
 import { useTools } from "../hooks/useTools";
 import { matchesSearch } from "../lib/settings-search";
 
 const AUTO_APPROVE_KEY = "agent.auto_approve_tools";
+
+type ToolsTabProps = {
+  settings?: Record<string, unknown>;
+  onSave?: (key: string, value: unknown) => void;
+  savedKeys?: Record<string, boolean>;
+  isLoading?: boolean;
+  searchQuery?: string;
+};
 
 function translatedToolDescription(t, tool) {
   const key = `tools.description.${tool.name}`;
@@ -58,7 +71,7 @@ function AutoApproveCard({ settings, onSave, savedKeys, isLoading }) {
 function ToolRow({ tool, pendingPermission, onPermissionChange, isSaved }) {
   const t = useT();
   const description = translatedToolDescription(t, tool);
-  const permissionStates = [
+  const permissionStates: SelectMenuOption[] = [
     { value: "default", label: t("tools.followDefault"), tone: "neutral" },
     { value: "always_allow", label: t("tools.alwaysAllow"), tone: "positive" },
     { value: "ask_each_time", label: t("tools.askEachTime"), tone: "warning" },
@@ -122,7 +135,11 @@ function ToolRow({ tool, pendingPermission, onPermissionChange, isSaved }) {
 
       <div className="flex shrink-0 items-center gap-3">
         {isLocked
-          ? (<Badge tone={current.tone} label={current.label} size="sm" />)
+          ? (<Badge
+              tone={current.tone === "neutral" ? "muted" : current.tone}
+              label={current.label}
+              size="sm"
+            />)
           : (
               <SelectMenu
                 value={selectedState}
@@ -151,7 +168,7 @@ export function ToolsTab({
   savedKeys = {},
   isLoading = false,
   searchQuery = "",
-}) {
+}: ToolsTabProps) {
   const t = useT();
   const {
     tools,
@@ -172,15 +189,15 @@ export function ToolsTab({
           isLoading={isLoading}
         />
         <Card padding="md">
-          <div className="mb-4 h-3 w-28 animate-pulse rounded bg-[var(--v2-surface-muted)]" />
+          <Skeleton className="mb-4 h-3 w-28 rounded" />
           {[1, 2, 3, 4, 5].map(
             (i) => (
               <div
                 key={i}
                 className="flex items-center justify-between border-t border-[var(--v2-panel-border)] py-3.5 first:border-0"
               >
-                <div className="h-4 w-36 animate-pulse rounded bg-[var(--v2-surface-muted)]" />
-                <div className="h-8 w-28 animate-pulse rounded bg-[var(--v2-surface-muted)]" />
+                <Skeleton className="h-4 w-36 rounded" />
+                <Skeleton className="h-8 w-28 rounded" />
               </div>
             )
           )}
@@ -198,11 +215,9 @@ export function ToolsTab({
           savedKeys={savedKeys}
           isLoading={isLoading}
         />
-        <Card padding="md">
-          <p className="text-sm text-[var(--v2-danger-text)]">
-            {t("tools.failedLoad", { message: query.error.message })}
-          </p>
-        </Card>
+        <InlineNotice tone="danger" role="alert">
+          {t("tools.failedLoad", { message: query.error.message })}
+        </InlineNotice>
       </div>
     );
   }
@@ -231,12 +246,9 @@ export function ToolsTab({
 
       {permissionError &&
       (
-        <div
-          className="rounded-md border border-[color-mix(in_srgb,var(--v2-danger-text)_30%,transparent)] bg-[var(--v2-danger-soft)] px-4 py-3 text-sm text-[var(--v2-danger-text)]"
-          role="alert"
-        >
+        <InlineNotice tone="danger" role="alert">
           {t("error.saveFailed", { message: permissionError.message })}
-        </div>
+        </InlineNotice>
       )}
 
       {searchQuery &&

@@ -19,7 +19,8 @@
 
 use ironclaw_config::BudgetDefaults;
 use ironclaw_event_log::{SecurityBoundary, SecurityDecision};
-use ironclaw_host_api::ids::ProcessId;
+use ironclaw_host_api::{ids::ProcessId, model_result_preview::ModelResultJsonPage};
+use ironclaw_llm::Role;
 use ironclaw_loop_contracts::{BatchPolicyKind, LoopHostMilestoneKind, LoopRecoveryClass};
 use ironclaw_processes::ProcessKind;
 use ironclaw_resources::{ResourceAccount, ResourceGovernor, ResourceTally};
@@ -29,6 +30,8 @@ use rust_decimal::Decimal;
 
 use super::builder::RebornIntegrationHarness;
 use super::doubles::TRANSCRIPT_FAILURE_SECRET;
+use super::reply::RebornScriptedReply;
+use crate::support::trace_llm::{first_divergence, leading_system_block};
 
 type HarnessResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -107,7 +110,7 @@ pub enum ToolErrorClass {
 impl ToolErrorClass {
     /// The `safe_summary` prefix the executor writes for this class — see
     /// `capability_{failed,denied}_summary` in
-    /// `crates/loop/ironclaw_agent_loop/src/executor/capabilities.rs`.
+    /// `crates/loop/ironclaw_agent_loop/src/executor/capability_failure.rs`.
     fn summary_prefix(self) -> &'static str {
         match self {
             Self::Failed => "capability failed with ",
@@ -117,6 +120,77 @@ impl ToolErrorClass {
 }
 
 impl RebornIntegrationHarness {
+    /// Proves the most recent successful result for `capability_id` crossed the
+    /// production durable-result seam and can be parsed back through the
+    /// runtime-neutral `result_read` JSON root view.
+    ///
+    /// Call this only after the capability turn has completed. The dependent
+    /// `result_ref` is host-minted, so the follow-up model script must be
+    /// enqueued after reading it from persisted thread history.
+    pub async fn assert_latest_result_json_round_trips(
+        &self,
+        capability_id: &str,
+    ) -> HarnessResult<()> {
+        let expected = self.tool_result_output(capability_id).await?;
+        let result_ref = self.latest_tool_result_ref().await?;
+        self.push_script([
+            RebornScriptedReply::tool_call(
+                "builtin.result_read",
+                serde_json::json!({
+                    "result_ref": result_ref,
+                    "offset": 0,
+                    "max_bytes": ironclaw_host_api::model_result_preview::MODEL_RESULT_PREVIEW_MAX_BYTES,
+                    "json_pointer": "",
+                }),
+            ),
+            RebornScriptedReply::text("durable result verified"),
+        ]);
+        self.submit_turn("read the complete stored tool result as JSON")
+            .await?;
+        let envelopes = self.persisted_tool_result_envelopes().await?;
+        let latest = envelopes
+            .last()
+            .ok_or("result_read did not persist a tool-result envelope")?;
+        let preview = latest
+            .model_observation
+            .as_ref()
+            .and_then(|observation| observation["detail"]["preview"].as_str())
+            .ok_or_else(|| {
+                format!(
+                    "result_read did not persist a model-visible JSON-page preview; latest envelope: {latest:?}"
+                )
+            })?;
+        let page = ModelResultJsonPage::from_json_str(preview)
+            .map_err(|error| format!("result_read preview was not a valid JSON page: {error}"))?;
+        if page.result_ref != result_ref {
+            return Err("result_read returned a different durable result reference".into());
+        }
+        if !page.json_pointer.is_empty() {
+            return Err("result_read did not return the requested JSON root view".into());
+        }
+        if !page.omitted.is_empty() {
+            return Err(format!(
+                "{capability_id} output exceeds the JSON page budget; the root view omitted: {:?}",
+                page.omitted
+            )
+            .into());
+        }
+        if page.content != expected {
+            if page.content.to_string().contains("\"[redacted]\"") {
+                return Err(format!(
+                    "{capability_id} output is credential-redacted in the model-visible JSON view"
+                )
+                .into());
+            }
+            return Err(format!(
+                "result_read JSON root differed from {capability_id} output: expected {expected}, got {}",
+                page.content
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     /// Assert the complete fail-closed outcome shared by assistant and tool
     /// transcript-write failures.
     pub async fn assert_transcript_failure_terminal(
@@ -500,6 +574,165 @@ impl RebornIntegrationHarness {
         Ok(())
     }
 
+    /// Assert every captured model request carried a byte-identical system
+    /// prompt — the cache-prefix stability invariant (#6985): loop-control
+    /// nudges, the runtime clock, and other per-call context must ride the
+    /// conversation tail, never rewrite the cached prefix. Requires at least
+    /// two captured requests so the assertion cannot pass vacuously.
+    pub async fn assert_system_prompts_identical(&self) -> HarnessResult<()> {
+        // Per REQUEST, not a flattened message list: flattening loses which
+        // request produced which block, so a request that shipped no system
+        // prompt at all would pass silently and a request that legitimately
+        // shipped two identical blocks would fail.
+        let requests = self.scripted_llm.captured_requests();
+        if requests.len() < 2 {
+            return Err(format!(
+                "need at least two captured model requests to prove stability; saw {}",
+                requests.len()
+            )
+            .into());
+        }
+        let mut blocks = Vec::with_capacity(requests.len());
+        for (index, messages) in requests.iter().enumerate() {
+            let block = leading_system_block(messages);
+            if block.is_empty() {
+                return Err(format!(
+                    "request {index} carried no leading system block; \
+                     cannot compare cached prefixes"
+                )
+                .into());
+            }
+            blocks.push(block);
+        }
+        for (index, block) in blocks.iter().enumerate().skip(1) {
+            if block != &blocks[0] {
+                return Err(format!(
+                    "system prompt of request {index} diverged from request 0 — \
+                     the provider-cached prefix is not stable (#6985):\n{}",
+                    first_divergence(&blocks[0], block)
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Assert `needle` reached the model as a [`Role::HostReminder`] message
+    /// positioned AFTER every thread message in that request (#6985).
+    ///
+    /// Presence plus system-prefix exclusion is not enough on its own: a
+    /// regression that emitted the value before the thread messages, or at the
+    /// wrong role, satisfies both and still destroys cache reuse (a message
+    /// ahead of the transcript relocates every byte after it) or hijacks the
+    /// last-user-message consumers. This pins position and role directly.
+    pub async fn assert_rides_conversation_tail(&self, needle: &str) -> HarnessResult<()> {
+        let requests = self.scripted_llm.captured_requests();
+        let mut checked = 0usize;
+        for (request_index, messages) in requests.iter().enumerate() {
+            let Some(at) = messages
+                .iter()
+                .position(|message| message.content.contains(needle))
+            else {
+                continue;
+            };
+            if messages[at].role != Role::HostReminder {
+                return Err(format!(
+                    "request {request_index}: {needle:?} reached the model at role {:?}; host guidance pinned to a \
+                     transcript position must be Role::HostReminder so last-user-message \
+                     consumers (capability guard, smart routing, trace hints) skip it",
+                    messages[at].role
+                )
+                .into());
+            }
+            // Every thread message — the user's turns, the assistant's replies,
+            // tool results — must precede it.
+            if let Some(last_thread) = messages
+                .iter()
+                .rposition(|message| !matches!(message.role, Role::System | Role::HostReminder))
+                && last_thread > at
+            {
+                return Err(format!(
+                    "request {request_index}: {needle:?} sat at index {at}, ahead of the thread message at index \
+                     {last_thread}; per-call context must ride the conversation TAIL or it \
+                     relocates every byte of transcript after it"
+                )
+                .into());
+            }
+            checked += 1;
+        }
+        if checked > 0 {
+            return Ok(());
+        }
+        Err(format!(
+            "no captured model request carried {needle:?} in any message ({} request(s) captured)",
+            requests.len()
+        )
+        .into())
+    }
+
+    /// Assert the last `Role::User` message of every captured request is the
+    /// user's own speech — the seam three production consumers read (#6985).
+    ///
+    /// `unavailable_requested_capability_guard`, `SmartRoutingProvider::classify`
+    /// and the trace-replay request hint each scan back for `Role::User`. The
+    /// host reminder is the final message on nearly every call, so if it ever
+    /// carried the user role those consumers would silently read host
+    /// boilerplate instead of the request.
+    pub async fn assert_last_user_message_is(&self, expected: &str) -> HarnessResult<()> {
+        let requests = self.scripted_llm.captured_requests();
+        if requests.is_empty() {
+            return Err("vacuous: no model requests were captured"
+                .to_string()
+                .into());
+        }
+        for (index, messages) in requests.iter().enumerate() {
+            let last_user = messages
+                .iter()
+                .rev()
+                .find(|message| message.role == Role::User)
+                .ok_or_else(|| format!("request {index} carried no Role::User message"))?;
+            if !last_user.content.contains(expected) {
+                return Err(format!(
+                    "request {index}: last Role::User message was {:?}, expected it to contain \
+                     {expected:?} — host guidance must not displace the user's own message",
+                    last_user.content
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Assert no captured request rewrote the cached prompt prefix without a
+    /// tool-surface change to explain it (#6985).
+    ///
+    /// Weaker than [`assert_system_prompts_identical`] and usable on threads
+    /// that legitimately change their tool surface mid-run (installing an
+    /// extension rewrites the capability list, and that invalidation is the
+    /// correct price of a real change). Mirrors the gate every
+    /// `tests/e2e/mock_llm.py` test gets from the `assert_prompt_cache_reuse`
+    /// fixture.
+    pub async fn assert_prompt_cache_prefix_stable(&self) -> HarnessResult<()> {
+        let captured = self.scripted_llm.captured_requests().len();
+        if captured < 2 {
+            return Err(format!(
+                "vacuous: need at least two captured model requests to compare cached prefixes; \
+                 saw {captured}"
+            )
+            .into());
+        }
+        let churn = self.scripted_llm.prompt_cache_prefix_churn();
+        if churn.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "the cached system prefix changed while the advertised tool surface \
+             stayed identical — per-call content is sitting in the cached prefix \
+             and every model call pays full input cost for it (#6985): {churn:#?}"
+        )
+        .into())
+    }
+
     /// Assert that some model request this thread sent to the scripted provider
     /// contains `needle` anywhere in its serialized messages — the caller-tier
     /// proof that host-injected context (e.g. activated-skill instructions)
@@ -519,6 +752,29 @@ impl RebornIntegrationHarness {
             requests.len()
         )
         .into())
+    }
+
+    /// Assert no captured model request contains `needle` anywhere in its
+    /// serialized messages. Fails rather than passing vacuously when no model
+    /// requests were captured.
+    pub async fn assert_model_request_excludes(&self, needle: &str) -> HarnessResult<()> {
+        let requests = self.scripted_llm.captured_requests();
+        if requests.is_empty() {
+            return Err(format!(
+                "vacuous exclusion: no model requests were captured; cannot prove {needle:?} was omitted"
+            )
+            .into());
+        }
+        for messages in &requests {
+            let rendered = serde_json::to_string(messages)
+                .map_err(|e| format!("serialize captured model request: {e}"))?;
+            if rendered.contains(needle) {
+                return Err(
+                    format!("captured model request unexpectedly contained {needle:?}").into(),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Assert that the textual `content` of some message sent to the model
@@ -542,6 +798,48 @@ impl RebornIntegrationHarness {
         .into())
     }
 
+    /// Assert exactly `expected` distinct tool results sent to the model contain
+    /// `needle`. Tool results recur in later requests as conversation history,
+    /// so count provider tool-call ids rather than flattened message instances.
+    pub async fn assert_model_tool_result_content_occurrences(
+        &self,
+        needle: &str,
+        expected: usize,
+    ) -> HarnessResult<()> {
+        let requests = self.scripted_llm.captured_requests();
+        let tool_results: std::collections::BTreeMap<&str, &str> = requests
+            .iter()
+            .flatten()
+            .filter(|message| message.role == Role::Tool)
+            .filter_map(|message| {
+                message
+                    .tool_call_id
+                    .as_deref()
+                    .map(|tool_call_id| (tool_call_id, message.content.as_str()))
+            })
+            .collect();
+        let matching = tool_results
+            .values()
+            .filter(|content| content.contains(needle))
+            .count();
+        if matching == expected {
+            return Ok(());
+        }
+        let seen: Vec<_> = tool_results
+            .into_iter()
+            .map(|(tool_call_id, content)| {
+                let preview: String = content.chars().take(1024).collect();
+                format!("{tool_call_id}={preview}")
+            })
+            .collect();
+        Err(format!(
+            "expected {expected} distinct model-visible tool result(s) containing {needle:?}, saw {} across {} request(s): {seen:?}",
+            matching,
+            requests.len()
+        )
+        .into())
+    }
+
     /// Assert that the final interactive model request still carries `needle`.
     /// This avoids a vacuous pass from an earlier request when testing context
     /// retained across a long-running turn.
@@ -559,6 +857,22 @@ impl RebornIntegrationHarness {
             requests.len()
         )
         .into())
+    }
+
+    /// Assert that the final interactive model request omits `needle`.
+    ///
+    /// Earlier requests may contain the value legitimately, so this checks only
+    /// the caller-visible prompt produced after the state transition under test.
+    pub async fn assert_last_model_message_content_not_contains(
+        &self,
+        needle: &str,
+    ) -> HarnessResult<()> {
+        let requests = self.scripted_llm.captured_requests();
+        let last = requests.last().ok_or("no model requests were captured")?;
+        if last.iter().any(|message| message.content.contains(needle)) {
+            return Err(format!("final model request unexpectedly contained {needle:?}").into());
+        }
+        Ok(())
     }
 
     /// Assert that one model-visible message contains every `needle` in the
@@ -1390,10 +1704,10 @@ impl RebornIntegrationHarness {
     /// Assert some persisted `ToolResultReference`'s raw `safe_summary` text
     /// contains `text` — NO class-prefix requirement. Complements
     /// [`assert_tool_error`] for executor-synthesized `CapabilityErrorSummary`s
-    /// (filtered-surface denial, stale-surface retry, gate-declined
-    /// short-circuit — `executor/capabilities.rs`) that are fixed host-authored
-    /// literals with no host-returned text, so `assert_tool_error`'s prefix
-    /// match can never succeed for them.
+    /// (filtered- or stale-surface outcomes in `executor/capabilities.rs`;
+    /// denied-resume and retry outcomes in `executor/capability_dispatch.rs`)
+    /// that are fixed host-authored literals with no host-returned text, so
+    /// `assert_tool_error`'s prefix match can never succeed for them.
     pub async fn assert_tool_error_summary_contains(&self, text: &str) -> HarnessResult<()> {
         let summaries = self.persisted_tool_error_summaries().await?;
         if summaries.iter().any(|summary| summary.contains(text)) {
@@ -1691,12 +2005,13 @@ impl RebornIntegrationHarness {
         }
         let seen: Vec<String> = results
             .iter()
-            .map(|result| result.capability_id.as_str().to_string())
+            .map(|result| {
+                let output = result.output.to_string();
+                let preview: String = output.chars().take(4096).collect();
+                format!("{}={preview}", result.capability_id.as_str())
+            })
             .collect();
-        Err(format!(
-            "no recorded capability result containing {needle:?}; saw results for {seen:?}"
-        )
-        .into())
+        Err(format!("no recorded capability result containing {needle:?}; saw {seen:?}").into())
     }
 
     /// Return the parsed JSON `output` of the MOST RECENT recorded capability

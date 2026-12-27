@@ -632,6 +632,56 @@ async fn replay_projection_folds_dispatch_lifecycle_into_capability_activity() {
 }
 
 #[tokio::test]
+async fn exact_run_capability_activity_read_excludes_neighboring_runs() {
+    let log = Arc::new(InMemoryDurableEventLog::new());
+    let service = ReplayEventProjectionService::new(Arc::clone(&log));
+    let mut owner_scope = scope_for_thread(ThreadId::new("thread-exact-run-facts").unwrap());
+    let selected_run = InvocationId::new();
+    let neighboring_run = InvocationId::new();
+
+    let mut selected_event = RuntimeEvent::capability_activity_succeeded(
+        owner_scope.clone(),
+        CapabilityId::new("gmail.search").unwrap(),
+        provider_id(),
+        RuntimeKind::Script,
+        42,
+    );
+    selected_event.parent_invocation_id = Some(selected_run);
+    log.append(selected_event).await.unwrap();
+
+    owner_scope.invocation_id = InvocationId::new();
+    let mut neighboring_event = RuntimeEvent::capability_activity_failed(
+        owner_scope.clone(),
+        CapabilityId::new("slack.send").unwrap(),
+        Some(provider_id()),
+        Some(RuntimeKind::Script),
+        "provider_error",
+    );
+    neighboring_event.parent_invocation_id = Some(neighboring_run);
+    log.append(neighboring_event).await.unwrap();
+
+    let mut projection_resource_scope = owner_scope;
+    projection_resource_scope.thread_id = None;
+    let window = service
+        .capability_activities_for_run(
+            ProjectionScope::from_resource_scope(&projection_resource_scope),
+            selected_run,
+            16,
+        )
+        .await
+        .unwrap();
+
+    assert!(!window.truncated);
+    assert_eq!(window.activities.len(), 1);
+    assert_eq!(window.activities[0].run_id, Some(selected_run));
+    assert_eq!(window.activities[0].capability_id.as_str(), "gmail.search");
+    assert_eq!(
+        window.activities[0].status,
+        CapabilityActivityStatus::Completed
+    );
+}
+
+#[tokio::test]
 async fn replay_projection_folds_process_completed_into_completed_capability_activity() {
     let log = Arc::new(InMemoryDurableEventLog::new());
     let service = ReplayEventProjectionService::new(Arc::clone(&log));
@@ -1019,6 +1069,77 @@ async fn replay_projection_preserves_safe_capability_error_detail() {
     assert_eq!(activity.status, CapabilityActivityStatus::Failed);
     assert_eq!(activity.error_kind.as_deref(), Some("invalid_input"));
     assert_eq!(activity.error_detail.as_deref(), Some(detail));
+}
+
+#[tokio::test]
+async fn terminal_only_model_stream_reaches_the_same_final_run_projection() {
+    let historical_log = Arc::new(InMemoryDurableEventLog::new());
+    let terminal_only_log = Arc::new(InMemoryDurableEventLog::new());
+    let historical_service = ReplayEventProjectionService::new(Arc::clone(&historical_log));
+    let terminal_only_service = ReplayEventProjectionService::new(Arc::clone(&terminal_only_log));
+    let scope = scope_for_thread(ThreadId::new("thread-model-stream-parity").unwrap());
+    let model_capability = CapabilityId::new("loop.model").unwrap();
+    let reply_capability = CapabilityId::new("loop.assistant_reply").unwrap();
+
+    historical_log
+        .append(RuntimeEvent::model_started(
+            scope.clone(),
+            model_capability.clone(),
+        ))
+        .await
+        .unwrap();
+    historical_log
+        .append(RuntimeEvent::model_completed(
+            scope.clone(),
+            model_capability.clone(),
+        ))
+        .await
+        .unwrap();
+    terminal_only_log
+        .append(RuntimeEvent::model_completed_with_duration(
+            scope.clone(),
+            model_capability,
+            17,
+        ))
+        .await
+        .unwrap();
+    for log in [
+        historical_log.as_ref() as &dyn DurableEventLog,
+        terminal_only_log.as_ref() as &dyn DurableEventLog,
+    ] {
+        log.append(RuntimeEvent::assistant_reply_finalized(
+            scope.clone(),
+            reply_capability.clone(),
+        ))
+        .await
+        .unwrap();
+    }
+
+    let request = ProjectionRequest {
+        scope: ProjectionScope::from_resource_scope(&scope),
+        after: None,
+        limit: 16,
+    };
+    let historical = historical_service.snapshot(request.clone()).await.unwrap();
+    let terminal_only = terminal_only_service.snapshot(request).await.unwrap();
+    assert_eq!(historical.runs.len(), 1);
+    assert_eq!(terminal_only.runs.len(), 1);
+    let historical_run = &historical.runs[0];
+    let terminal_only_run = &terminal_only.runs[0];
+    assert_eq!(
+        historical_run.invocation_id,
+        terminal_only_run.invocation_id
+    );
+    assert_eq!(
+        historical_run.capability_id,
+        terminal_only_run.capability_id
+    );
+    assert_eq!(historical_run.thread_id, terminal_only_run.thread_id);
+    assert_eq!(historical_run.status, terminal_only_run.status);
+    assert_eq!(historical_run.provider, terminal_only_run.provider);
+    assert_eq!(historical_run.runtime, terminal_only_run.runtime);
+    assert_eq!(historical_run.process_id, terminal_only_run.process_id);
+    assert_eq!(historical_run.error_kind, terminal_only_run.error_kind);
 }
 
 #[tokio::test]
@@ -1683,6 +1804,7 @@ async fn replay_projection_re_sanitizes_unsanitized_runtime_events_from_custom_b
         runtime: Some(RuntimeKind::Script),
         process_id: Some(ProcessId::new()),
         output_bytes: None,
+        duration_ms: None,
         error_kind: Some(raw.to_string()),
         error_summary: None,
         hook_id: None,
@@ -2396,6 +2518,7 @@ async fn replay_projection_re_sanitizes_recovery_labels_from_custom_backend() {
         runtime: None,
         process_id: None,
         output_bytes: None,
+        duration_ms: None,
         error_kind: None,
         error_summary: None,
         hook_id: None,
@@ -2460,6 +2583,7 @@ async fn hook_runtime_events_project_with_sanitized_hook_metadata() {
         runtime: None,
         process_id: None,
         output_bytes: None,
+        duration_ms: None,
         error_kind: None,
         error_summary: None,
         hook_id: Some("0123456789abcdef".repeat(4)), // 64-char blake3 hex
@@ -2483,6 +2607,7 @@ async fn hook_runtime_events_project_with_sanitized_hook_metadata() {
         runtime: None,
         process_id: None,
         output_bytes: None,
+        duration_ms: None,
         error_kind: None,
         error_summary: None,
         hook_id: Some("0123456789abcdef".repeat(4)),
@@ -2506,6 +2631,7 @@ async fn hook_runtime_events_project_with_sanitized_hook_metadata() {
         runtime: None,
         process_id: None,
         output_bytes: None,
+        duration_ms: None,
         error_kind: None,
         error_summary: None,
         hook_id: Some("fedcba9876543210".repeat(4)),
@@ -2588,6 +2714,7 @@ async fn non_hook_runtime_events_project_with_no_hook_metadata() {
         runtime: Some(RuntimeKind::Script),
         process_id: Some(ProcessId::new()),
         output_bytes: Some(42),
+        duration_ms: None,
         error_kind: None,
         error_summary: None,
         hook_id: None,
@@ -2658,6 +2785,7 @@ async fn hook_runtime_events_do_not_alter_run_status_projection() {
         runtime: None,
         process_id: None,
         output_bytes: None,
+        duration_ms: None,
         error_kind: None,
         error_summary: None,
         hook_id: None,
@@ -2684,6 +2812,7 @@ async fn hook_runtime_events_do_not_alter_run_status_projection() {
         runtime: None,
         process_id: None,
         output_bytes: None,
+        duration_ms: None,
         error_kind: None,
         error_summary: None,
         hook_id: Some("0123456789abcdef".repeat(4)),
@@ -2707,6 +2836,7 @@ async fn hook_runtime_events_do_not_alter_run_status_projection() {
         runtime: None,
         process_id: None,
         output_bytes: None,
+        duration_ms: None,
         error_kind: None,
         error_summary: None,
         hook_id: Some("0123456789abcdef".repeat(4)),
@@ -2773,6 +2903,7 @@ async fn hook_only_runtime_events_default_run_status_to_running() {
         runtime: None,
         process_id: None,
         output_bytes: None,
+        duration_ms: None,
         error_kind: None,
         error_summary: None,
         hook_id: Some("0123456789abcdef".repeat(4)),

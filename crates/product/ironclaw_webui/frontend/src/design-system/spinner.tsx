@@ -10,16 +10,23 @@
  * Props
  *   className  extra classes (e.g. sizing / color); defaults to h-4 w-4.
  */
+import type { ComponentPropsWithoutRef } from "react";
+
+import { useT } from "../lib/i18n";
 import { cn } from "../utils/cn";
 
-export function Spinner({ className = "" } = {}) {
+export type SpinnerProps = Omit<ComponentPropsWithoutRef<"svg">, "children">;
+
+export function Spinner({ className = "", "aria-label": ariaLabel, ...rest }: SpinnerProps = {}) {
+  const t = useT();
   return (
     <svg
+      {...rest}
       className={cn("v2-spin shrink-0", className || "h-4 w-4")}
       viewBox="0 0 24 24"
       fill="none"
       role="status"
-      aria-label="Loading"
+      aria-label={ariaLabel || t("common.loading")}
     >
       <circle
         cx="12"

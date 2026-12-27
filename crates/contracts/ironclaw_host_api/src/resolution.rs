@@ -470,6 +470,10 @@ pub struct OutcomeRefs {
 /// suppressed by model-visible safety validation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ResultPreviewMeta {
+    /// True only when the host constructed the preview as a typed JSON page.
+    /// Provider output that merely resembles the page wire shape remains false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub structured_json_view: bool,
     /// The result ref the preview is OF. A `result_read` reading ANOTHER result
     /// presents that original's ref (so the model continues reading the original,
     /// not the read's own chunk output); for a normal completed result it equals
@@ -507,12 +511,17 @@ impl ResultPreviewMeta {
     /// True when no continuation metadata is present (the preview is complete or
     /// absent) — the `skip_serializing_if` predicate keeping the wire clean.
     pub fn is_empty(&self) -> bool {
-        self.referenced_result_ref.is_none()
+        !self.structured_json_view
+            && self.referenced_result_ref.is_none()
             && self.total_bytes.is_none()
             && self.next_offset.is_none()
             && self.item_count.is_none()
             && self.summary.is_none()
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A dispatched capability's result — tool success OR recoverable failure (§3).
@@ -1123,6 +1132,55 @@ mod tests {
             progress: ResultProgress::default(),
             terminate_hint: TerminateHint::default(),
         }
+    }
+
+    #[test]
+    fn persisted_resolution_maps_unknown_failure_tags_and_ignores_additive_fields() {
+        let mut wire = serde_json::to_value(Resolution::Done(outcome(
+            ToolVerdict::recoverable_failure_with_diagnostic(
+                FailureKind::OperationFailed,
+                ModelFailureDiagnostic::Diagnostic {
+                    text: ModelDiagnostic::new("provider rejected the operation").unwrap(),
+                },
+            ),
+        )))
+        .unwrap();
+        let done = wire
+            .get_mut("done")
+            .and_then(serde_json::Value::as_object_mut)
+            .unwrap();
+        done.insert(
+            "future_additive_field".to_string(),
+            serde_json::json!({ "ignored": true }),
+        );
+        let verdict = done
+            .get_mut("verdict")
+            .and_then(|value| value.get_mut("recoverable_failure"))
+            .and_then(serde_json::Value::as_object_mut)
+            .unwrap();
+        verdict.insert(
+            "error_kind".to_string(),
+            serde_json::json!("future_provider_failure"),
+        );
+        verdict.insert(
+            "future_diagnostic_metadata".to_string(),
+            serde_json::json!({ "version": 2 }),
+        );
+
+        let restored: Resolution = serde_json::from_value(wire).unwrap();
+        let Resolution::Done(outcome) = restored else {
+            panic!("persisted recoverable failure must remain a done outcome");
+        };
+        assert_eq!(
+            outcome.verdict.error_kind(),
+            Some(&FailureKind::Unclassified),
+            "an unknown persisted failure tag must fail visibly without becoming success"
+        );
+        assert!(!outcome.verdict.is_success());
+        assert_eq!(
+            outcome.verdict.error_kind().map(|kind| kind.fate()),
+            Some(crate::result_meta::FailureFate::ModelVisible)
+        );
     }
 
     /// The §5.3 acceptance table is the definition of done: every one of today's

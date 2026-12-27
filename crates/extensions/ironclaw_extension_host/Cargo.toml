@@ -70,6 +70,9 @@ axum = { version = "0.8" }
 fs4 = "1.1"
 futures = "0.3"
 lru = { version = "0.18" }
+# Query-value escaping for the connect link appended to a channel's
+# `connect_required` notice (extension ids come from durable records).
+percent-encoding = "2"
 rand = "0.10"
 rust_decimal = { version = "1", features = ["serde", "serde-with-str"] }
 secrecy = "0.10"
@@ -103,7 +106,7 @@ ironclaw_resources = { path = "../../kernel/ironclaw_resources", features = ["te
 ironclaw_slack_extension = { path = "../packages/slack" }
 http-body-util = "0.1"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
 # Installs a level-appropriate subscriber so a `tracing` body actually runs
 # under test: `tracing` short-circuits on the null dispatcher, so without one

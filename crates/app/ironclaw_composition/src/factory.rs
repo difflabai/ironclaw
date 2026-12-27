@@ -34,6 +34,7 @@ use crate::input::{
     OAuthDcrCallbackConfig, OAuthProviderBackendConfig, PostgresPoolSource,
     RebornLocalRuntimeIdentity, RebornRuntimeProcessBinding, RebornStorageInput,
 };
+use crate::notification_store_assembly::build_notification_inbox;
 use crate::operator_tool_catalog::ActiveRegistryOperatorToolCatalog;
 use crate::outbound_store_assembly::build_outbound_stores;
 use crate::runtime_input::RebornRuntimeIdentity;
@@ -79,7 +80,8 @@ use ironclaw_capabilities::{
 };
 use ironclaw_conversations::RebornFilesystemConversationServices;
 use ironclaw_conversations::{AdapterInstallationId, AdapterKind, ConversationActorPairingService};
-use ironclaw_event_log::{DurableAuditLog, DurableEventLog};
+use ironclaw_event_log::{DurableAuditLog, DurableEventLog, EventSink, NonBlockingEventSink};
+use ironclaw_event_store::{CoalescingEventSink, EventBatchConfig};
 use ironclaw_extension_contracts::external::ExternalActorRef;
 use ironclaw_extension_contracts::recipe::RecipeClientCredentials;
 use ironclaw_extension_host::channel_pairing::ChannelPairingRegistry;
@@ -152,13 +154,13 @@ use ironclaw_host_api::{
 };
 use ironclaw_host_runtime::memory_provider::MemoryServiceResolver;
 use ironclaw_host_runtime::{
-    CapabilitySurfaceVersion, FirstPartyCapabilityRegistry, HostProcessPort, HostRuntimeServices,
-    PostEditCheckConfig, ProductAuthProviderRuntimePorts, RuntimeCredentialAccessSecret,
+    CapabilitySurfaceVersion, HostProcessPort, HostRuntimeServices, PostEditCheckConfig,
+    ProductAuthProviderRuntimePorts, RuntimeCredentialAccessSecret,
     RuntimeCredentialAccountRequest, RuntimeCredentialAccountResolver, TriggerCreateHook,
-    builtin_first_party_package,
+    builtin_first_party_package, projected_trigger_capability_call_facts_source,
 };
 use ironclaw_host_runtime::{
-    builtin_first_party_handlers_with_trigger_create_hook_for_process_backend,
+    builtin_first_party_handlers_with_trigger_services_and_facts_for_process_backend,
     builtin_first_party_package_for_process_backend,
 };
 use ironclaw_identity::projects::ProjectRepository;
@@ -168,7 +170,9 @@ use ironclaw_outbound::{CommunicationPreferenceRepository, ReplyAttachmentIntent
 use ironclaw_outbound::{
     DeliveredGateRouteStore, OutboundStateStorePort, TriggeredRunDeliveryStore,
 };
-use ironclaw_processes::{ProcessConcurrencyLimits, ProcessJournalStore, ProcessServices};
+use ironclaw_processes::{
+    ProcessConcurrencyLimits, ProcessJournalStore, ProcessResultStore, ProcessServices,
+};
 use ironclaw_product_contracts::account_setup::{
     ChannelConnectionNoticePolicy, ExtensionAccountSetupDescriptor,
 };
@@ -190,7 +194,6 @@ use ironclaw_triggers::{
 };
 use ironclaw_trust::{AdminConfig, AdminEntry, HostTrustAssignment, HostTrustPolicy};
 use ironclaw_turn_runner::runtime::ProcessRuntimeSystem;
-use ironclaw_turns::AgentTurnRuntimePort;
 use ironclaw_turns::{ExternalToolCatalog, InMemoryExternalToolCatalog};
 use secrecy::SecretString;
 
@@ -203,11 +206,9 @@ use auth_engine_assembly::{
 };
 mod trigger_creation_assembly;
 use trigger_creation_assembly::TriggerCreatorPairingHook;
+pub(crate) use trigger_creation_assembly::TriggerExecutionPolicyPreflight;
 #[cfg(test)]
 use trigger_creation_assembly::pair_trigger_creator;
-pub(crate) use trigger_creation_assembly::{
-    LateBoundAgentTurnRuntime, TriggerExecutionPolicyPreflight,
-};
 pub(crate) mod production_backend_assembly;
 mod production_build_assembly;
 mod runtime_lane_assembly;
@@ -256,6 +257,8 @@ pub(crate) type ComposedToolPermissionOverrideStore =
     ToolPermissionOverrideStore<CompositeRootFilesystem>;
 
 pub(crate) type ComposedAutoApproveSettingStore = AutoApproveSettingStore<CompositeRootFilesystem>;
+pub(crate) type ComposedNotificationInbox =
+    Arc<dyn ironclaw_notifications::NotificationInboxStorePort>;
 
 pub(crate) struct RebornRuntimeStores {
     pub(crate) host_runtime: Arc<dyn ironclaw_host_runtime::HostRuntime>,
@@ -286,6 +289,7 @@ pub(crate) struct RebornRuntimeStores {
         Arc<crate::outbound::MutableOutboundDeliveryTargetRegistry>,
     pub(crate) skill_auto_activate_learned: Arc<AtomicBool>,
     pub(crate) outbound_state: Arc<dyn OutboundStateStorePort>,
+    pub(crate) notification_inbox: ComposedNotificationInbox,
     pub(crate) reply_attachment_intents: Arc<dyn ReplyAttachmentIntentPort>,
     pub(crate) delivered_gate_routes: Arc<dyn DeliveredGateRouteStore>,
     pub(crate) triggered_run_delivery: Arc<dyn TriggeredRunDeliveryStore>,
@@ -308,14 +312,6 @@ pub(crate) struct RebornRuntimeStores {
             >,
         >,
     >,
-    /// Sibling read-only reply-target projection; repointed with the lifecycle
-    /// source by test-support harnesses.
-    #[cfg(any(test, feature = "test-support"))]
-    #[allow(
-        dead_code,
-        reason = "held for test-support rebinding after runtime construction"
-    )]
-    pub(crate) trigger_source_turn_state: Arc<std::sync::RwLock<Arc<dyn AgentTurnRuntimePort>>>,
     pub(crate) extension_management: Arc<RebornLocalExtensionManagementPort>,
     pub(crate) admin_configuration: Arc<ComposedAdminConfigurationService>,
     pub(crate) admin_configuration_uses: Arc<Vec<AdminConfigurationCatalogUse>>,
@@ -347,6 +343,13 @@ pub(crate) struct RebornRuntimeStores {
     /// resolved from its bundle at the same point `memory_lifecycle` is.
     /// `None` when unbound or the provider declares no `guidance_doc`.
     pub(crate) memory_guidance: Option<String>,
+    /// Prompt text for each scheduled pass op the bound memory provider
+    /// declares (#7664), by trigger, resolved from its bundle at the same
+    /// point `memory_lifecycle` is. Empty when it schedules nothing.
+    pub(crate) memory_scheduled_pass_prompts: Vec<(
+        ironclaw_extension_contracts::memory::MemoryScheduledTrigger,
+        String,
+    )>,
     /// The deployment's single workspace scoping decision, read by every
     /// workspace write lane (grants, approval leases, attachment handles).
     pub(crate) workspace_mounts: crate::runtime_mounts::WorkspaceMountPolicy,
@@ -360,11 +363,16 @@ pub(crate) struct RebornRuntimeStores {
     pub(crate) processes: ProcessRuntimeSystem,
     pub(crate) thread_service: Arc<dyn SessionThreadService>,
     pub(crate) trigger_repository: Arc<dyn TriggerRepository>,
+    pub(crate) trigger_manual_fire_runner:
+        Arc<crate::automation::trigger_poller::LateBoundTriggerManualFireRunner>,
     pub(crate) trigger_create_hook: Arc<TriggerCreatorPairingHook>,
     pub(crate) resource_governor: Arc<dyn ResourceGovernor>,
     pub(crate) budget_gate_store: Arc<dyn BudgetGateStorePort>,
     pub(crate) broadcast_budget_event_sink: Arc<BroadcastBudgetEventSink>,
     pub(crate) event_log: Arc<dyn DurableEventLog>,
+    /// One composition-owned write-behind sink shared by every runtime-event
+    /// producer over `event_log`.
+    pub(crate) runtime_event_sink: Arc<dyn NonBlockingEventSink>,
     pub(crate) audit_log: Arc<dyn DurableAuditLog>,
     pub(crate) admin_secret_provisioner: Arc<dyn ironclaw_assistant::AdminSecretProvisioner>,
     pub(crate) project_service: Arc<dyn ProjectService>,
@@ -393,6 +401,19 @@ pub(crate) struct RebornRuntimeStores {
     /// are consumed by `build_reborn_runtime` when the channel host assembly
     /// starts.
     pub(crate) channel_extension_bindings: Vec<crate::input::ChannelExtensionBinding>,
+    /// The binary-bound product projection reply sink, if a channel binding
+    /// carries one; `build_reborn_runtime` binds the live projection publisher
+    /// into it once the projection graph exists.
+    pub(crate) projection_reply_sink:
+        Option<std::sync::Arc<ironclaw_assistant::projection::reply_sink::ProjectionReplySink>>,
+    /// The channel whose `[channel.reply]` the host serves (the
+    /// authenticated-session channel); reply publication registers it as a
+    /// target for every run.
+    pub(crate) session_reply_channel: Option<ironclaw_host_api::ids::ExtensionId>,
+    /// Whether the build's channel-host start also starts reply publication
+    /// (`RebornHostBindings::start_reply_publication_at_build`; always true
+    /// outside deferring test harnesses).
+    pub(crate) start_reply_publication_at_build: bool,
     /// Manifest-declared deployment channel surfaces, independent of user
     /// installation/activation state.
     pub(crate) deployment_channels: Arc<ironclaw_extension_host::DeploymentChannelRegistry>,
@@ -1040,23 +1061,35 @@ fn write_standalone_secret_master_key(path: &Path, key: &str) -> Result<(), Rebo
                 reason: "standalone secrets master key could not be restricted: USERNAME is unset"
                     .to_string(),
             })?;
-        let status = std::process::Command::new("icacls")
+        // `icacls` writes a success banner to stdout. Capture it so commands
+        // such as `ironclaw extension search --json` keep stdout machine-clean.
+        let output = std::process::Command::new("icacls")
             .arg(path)
             .arg("/inheritance:r")
             .arg("/grant:r")
             .arg(format!("{account}:F"))
-            .status()
+            .output()
             .map_err(|error| RebornBuildError::InvalidConfig {
                 reason: format!(
                     "standalone secrets master key permissions could not be set: {error}"
                 ),
             })?;
-        if !status.success() {
+        if !output.status.success() {
             let _ = std::fs::remove_file(path);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = stderr.trim();
             return Err(RebornBuildError::InvalidConfig {
-                reason: format!(
-                    "standalone secrets master key permissions could not be set: icacls exited with {status}"
-                ),
+                reason: if stderr.is_empty() {
+                    format!(
+                        "standalone secrets master key permissions could not be set: icacls exited with {}",
+                        output.status
+                    )
+                } else {
+                    format!(
+                        "standalone secrets master key permissions could not be set: icacls exited with {}: {stderr}",
+                        output.status
+                    )
+                },
             });
         }
         file.write_all(key.as_bytes())
@@ -1203,23 +1236,6 @@ fn production_builtin_extension_registry(
         })?;
     insert_bound_memory_package(&mut registry, memory_package)?;
     Ok(registry)
-}
-
-fn production_first_party_registry_with_trigger_create_hook(
-    trigger_repository: Arc<dyn TriggerRepository>,
-    trigger_create_hook: Arc<dyn TriggerCreateHook>,
-    active_run_lookup: Arc<dyn TriggerActiveRunLookup>,
-    process_backend: ProcessBackendKind,
-) -> Result<FirstPartyCapabilityRegistry, RebornBuildError> {
-    builtin_first_party_handlers_with_trigger_create_hook_for_process_backend(
-        trigger_repository,
-        trigger_create_hook,
-        active_run_lookup,
-        process_backend,
-    )
-    .map_err(|error| RebornBuildError::InvalidConfig {
-        reason: format!("built-in first-party handlers are invalid: {error}"),
-    })
 }
 
 fn manifest_channel_account_setup_descriptors(

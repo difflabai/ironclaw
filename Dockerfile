@@ -13,9 +13,9 @@
 #   preview, or hosted-single-tenant-volume-sandboxed-railway for the explicit
 #   Railway Sandbox preview described in docs/internal/reborn/railway-sandbox-operator.md.
 
-FROM node:22.23.4-bookworm-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS node_toolchain
+FROM node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS node_toolchain
 
-FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 AS railway_cli
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS railway_cli
 
 ARG TARGETARCH
 ARG RAILWAY_CLI_VERSION=5.30.4
@@ -61,7 +61,11 @@ RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && npm --version \
     && corepack --version \
     && corepack enable pnpm \
-    && cargo install --locked cargo-chef@0.1.77
+    && cargo install --locked cargo-chef@0.1.78
+
+# Cargo resolves the libSQL verifier patch during prepare, cook and build.
+# Both build branches inherit the source at its workspace-relative path.
+COPY vendor/rustls-webpki-legacy/ vendor/rustls-webpki-legacy/
 
 FROM chef AS planner
 
@@ -111,11 +115,14 @@ RUN cargo build \
     --package ironclaw \
     --bin ironclaw
 
-FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 RUN apt-get -o Acquire::Retries=3 update \
     && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
         ca-certificates \
+        curl \
+        gosu \
+        openssh-server \
         postgresql-client \
         sqlite3 \
     && rm -rf /var/lib/apt/lists/*
@@ -127,20 +134,31 @@ COPY docker/reborn/config.hosted-single-tenant.toml /opt/ironclaw/reborn/config.
 COPY docker/reborn/config.hosted-single-tenant-volume.toml /opt/ironclaw/reborn/config.hosted-single-tenant-volume.toml
 COPY docker/reborn/config.production.toml /opt/ironclaw/reborn/config.production.toml
 COPY docker/reborn/entrypoint.sh /usr/local/bin/ironclaw-reborn-entrypoint
+COPY docker/reborn/start-sshd.sh /usr/local/bin/ironclaw-reborn-start-sshd
 
 ENV HOME=/home/ironclaw \
     IRONCLAW_REBORN_LOG=info \
     IRONCLAW_REBORN_SERVE_HOST=127.0.0.1
 
+# `agent` is a deliberate uid-1000 alias of `ironclaw`, not a separate,
+# lower-privileged account. A session logged in as `agent` (e.g. over SSH)
+# holds the full runtime identity and can read/write everything the IronClaw
+# process owns.
 RUN useradd -m -d /home/ironclaw -u 1000 ironclaw \
+    && useradd --non-unique --uid 1000 --gid ironclaw --home-dir /workspace --shell /bin/bash agent \
+    && passwd -d agent \
     && mkdir -p /data/ironclaw-reborn /workspace \
     && chown -R ironclaw:ironclaw /home/ironclaw /data/ironclaw-reborn /workspace \
-    && chmod +x /usr/local/bin/ironclaw-reborn-entrypoint
+    && chmod +x /usr/local/bin/ironclaw-reborn-entrypoint /usr/local/bin/ironclaw-reborn-start-sshd
 
 WORKDIR /workspace
 
-EXPOSE 3000
+EXPOSE 3000 2222
 
-USER ironclaw
+# The container starts as root; ironclaw-reborn-entrypoint performs the ONLY
+# privilege drop (exec gosu ironclaw). Anything that bypasses the entrypoint —
+# `docker run --entrypoint`, `docker exec` without `--user`, or a platform
+# custom start command — runs as root instead.
+USER root
 
 ENTRYPOINT ["ironclaw-reborn-entrypoint"]

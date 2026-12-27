@@ -1,4 +1,3 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -90,7 +89,9 @@ function createConfigurationGroupHarness(initialGroup, stateOverrides = {}) {
       React: ReactHarness,
       Button: "button",
       Input: "input",
+      InlineNotice: "InlineNotice",
       Panel: "section",
+      Skeleton: "div",
       clientActionId: () => "configuration-test-action",
       useAdminConfiguration: () => {},
       useT: () => (key) => `translated:${key}`,
@@ -195,7 +196,9 @@ test.each([
       React: {},
       Button: "button",
       Input: "input",
+      InlineNotice: "InlineNotice",
       Panel: "section",
+      Skeleton: "div",
       clientActionId: () => "configuration-test-action",
       useAdminConfiguration: () => ({ query, groups: [] }),
       useT: () => (key) => `translated:${key}`,

@@ -2,7 +2,7 @@
 name = "ironclaw_memory_mem0"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version.workspace = true
 description = "mem0-backed memory provider adapter for IronClaw Reborn (third-party provider lane for issue #3537 / #5264)"
 authors = ["NEAR AI <support@near.ai>"]
 license = "MIT OR Apache-2.0"

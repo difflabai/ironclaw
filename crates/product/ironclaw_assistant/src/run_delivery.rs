@@ -27,10 +27,18 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ironclaw_extension_contracts::channel_adapter::{OutboundPart, ReactionAction, RunReaction};
+use ironclaw_extension_contracts::channel_adapter::{
+    OutboundPart, OutboundVisibility, ReactionAction, RunReaction,
+};
 use ironclaw_extension_contracts::external::{ExternalConversationRef, ExternalEventId};
 use ironclaw_host_api::product_adapter::ProductAdapterError;
 use ironclaw_host_api::turn::{TurnRunId, TurnScope, TurnStatus};
+use ironclaw_notifications::{
+    LifecycleRef, NotificationAction, NotificationId, NotificationInboxError,
+    NotificationInboxStorePort, NotificationInitialState, NotificationKind,
+    NotificationMutationRequest, NotificationRecipient, NotificationSeverity, NotificationSource,
+    PublishNotificationRequest,
+};
 use ironclaw_outbound::{
     CommunicationPreferenceRepository, DeliveredGateRouteStore, OutboundDeliveryTargetProvider,
     OutboundError, OutboundStateStorePort,
@@ -43,7 +51,6 @@ use ironclaw_product_contracts::prompt_source::{
 };
 
 use crate::ProductSurfaceFailure;
-use crate::ProjectFilesystemReader;
 use crate::delivery_coordinator::{
     CoordinatedDeliveryError, CoordinatedDeliveryOutcome, DeliveryCoordinator, DeliveryIntent,
     NoticeDeliveryRequest,
@@ -52,12 +59,15 @@ use ironclaw_product_contracts::binding::ProductBindingResolver;
 use ironclaw_product_contracts::binding::ResolvedBinding;
 
 mod gate_routes;
+mod inbox_gate_observer;
 pub mod notifications;
 mod observer;
+mod pre_submit_failure;
 pub(crate) mod prompts;
 mod triggered;
 
 pub use observer::RunDeliveryObserver;
+pub use pre_submit_failure::PreSubmitFailureInboxNotifier;
 pub use triggered::TriggeredRunDeliveryDriver;
 
 const MAX_RUN_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -126,15 +136,17 @@ pub struct RunDeliveryServices {
     pub outbound_store: Arc<dyn OutboundStateStorePort>,
     pub route_store: Arc<dyn DeliveredGateRouteStore>,
     pub communication_preferences: Arc<dyn CommunicationPreferenceRepository>,
-    /// Canonical project-scoped reader used to materialize assistant-authored
-    /// `/workspace/...` references only after outbound policy approves the
-    /// delivery.
-    pub project_filesystem: Arc<dyn ProjectFilesystemReader>,
+    /// Durable product-owned Inbox destination. `None` is allowed only for
+    /// ingress-only/test graphs; production composition always supplies it.
+    pub notification_inbox: Option<Arc<dyn NotificationInboxStorePort>>,
     /// The owner-scoped outbound target catalog. The background-run notifier
     /// resolves the creator's stored notification-channel ids through it at
     /// fire time; a target that vanished since it was chosen simply drops out.
     pub delivery_targets: Arc<dyn OutboundDeliveryTargetProvider>,
-    /// The coordinator every send goes through (OUT-1: none bypasses).
+    /// The coordinator every send goes through (OUT-1: none bypasses). It
+    /// also owns the run's answer: the observer registers the originating
+    /// conversation as a reply publication target on it and never sends the
+    /// reply itself (design doc §6–§7).
     pub coordinator: Arc<DeliveryCoordinator>,
     /// The channel extension whose surface these components serve (the
     /// coordinator resolves the adapter + egress from the active snapshot by
@@ -212,8 +224,8 @@ pub enum RunDeliveryError {
     },
     #[error("run {run_id} did not finish before the delivery timeout")]
     RunWaitTimedOut { run_id: TurnRunId },
-    /// Timeout after at least one blocked-state notification (approval/auth
-    /// prompt) was already delivered. The user is not in silence, so no
+    /// Timeout after a blocked state was already surfaced through a channel
+    /// prompt or the durable WebUI Inbox. The user is not in silence, so no
     /// additional feedback message is needed.
     #[error("run {run_id} did not reach a terminal state after delivering a blocked notification")]
     RunWaitTimedOutAfterNotification { run_id: TurnRunId },
@@ -221,12 +233,30 @@ pub enum RunDeliveryError {
     InvalidProjectionRef { reason: String },
 }
 
-/// The last blocked state a watcher already notified about; a run returning
-/// to the same (status, gate) pair is not re-announced.
+/// The last blocked state a watcher already handled; a run returning to the
+/// same (status, gate) pair is not reprocessed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BlockedActionableMarker {
     pub(crate) status: TurnStatus,
     pub(crate) gate_ref: Option<String>,
+}
+
+/// The inbox kind a blocked run maps to. Shared by the session watcher and the
+/// triggered watcher so a gate cannot be published under one kind and resolved
+/// under another.
+pub(crate) fn blocked_status_notification_kind(status: TurnStatus) -> Option<NotificationKind> {
+    match status {
+        TurnStatus::BlockedApproval => Some(NotificationKind::ApprovalRequired),
+        TurnStatus::BlockedAuth => Some(NotificationKind::AuthenticationRequired),
+        _ => None,
+    }
+}
+
+pub(crate) fn blocked_status_notification(
+    state: &TurnRunState,
+) -> Option<(NotificationKind, &str)> {
+    let gate_ref = state.gate_ref.as_ref()?;
+    blocked_status_notification_kind(state.status).map(|kind| (kind, gate_ref.as_str()))
 }
 
 pub(crate) fn blocked_actionable_marker(state: &TurnRunState) -> Option<BlockedActionableMarker> {
@@ -238,6 +268,16 @@ pub(crate) fn blocked_actionable_marker(state: &TurnRunState) -> Option<BlockedA
                 .as_ref()
                 .map(|gate| gate.as_str().to_string()),
         }),
+        TurnStatus::BlockedResource => {
+            let gate_ref = state
+                .gate_ref
+                .as_ref()
+                .map(|gate| gate.as_str().to_string())?;
+            Some(BlockedActionableMarker {
+                status: state.status,
+                gate_ref: Some(gate_ref),
+            })
+        }
         _ => None,
     }
 }
@@ -261,7 +301,7 @@ pub(crate) async fn wait_for_actionable_state(
     scope: &TurnScope,
     run_id: TurnRunId,
     settings: &RunDeliverySettings,
-    delivered_blocked_marker: Option<&BlockedActionableMarker>,
+    observed_blocked_marker: Option<&BlockedActionableMarker>,
 ) -> Result<TurnRunState, RunDeliveryError> {
     let start = tokio::time::Instant::now();
     let mut poll_interval = settings.poll_interval;
@@ -276,7 +316,7 @@ pub(crate) async fn wait_for_actionable_state(
             return Ok(state);
         }
         if let Some(marker) = blocked_actionable_marker(&state)
-            && Some(&marker) != delivered_blocked_marker
+            && Some(&marker) != observed_blocked_marker
         {
             return Ok(state);
         }
@@ -389,9 +429,125 @@ pub(crate) fn turn_scope_from_thread_scope(
 }
 
 impl RunDeliveryServices {
+    /// Best-effort publication of bounded, metadata-only run state to the
+    /// authenticated WebUI Inbox. Returns `true` only when the durable store
+    /// accepted the record. External channel delivery remains separate.
+    pub(crate) async fn publish_inbox_notification(
+        &self,
+        user_id: &ironclaw_host_api::ids::UserId,
+        scope: &TurnScope,
+        run_id: TurnRunId,
+        kind: NotificationKind,
+        lifecycle_ref: Option<&str>,
+    ) -> bool {
+        let Some(inbox) = self.notification_inbox.as_ref() else {
+            return false;
+        };
+        let notification_id = match run_notification_inbox_id(run_id, kind, lifecycle_ref) {
+            Ok(id) => id,
+            Err(error) => {
+                tracing::warn!(%error, %run_id, "invalid durable Inbox notification id");
+                return false;
+            }
+        };
+        let lifecycle_ref = match lifecycle_ref.map(LifecycleRef::new).transpose() {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(%error, %run_id, "invalid durable Inbox lifecycle reference");
+                return false;
+            }
+        };
+        let severity = match kind {
+            NotificationKind::RunCompleted => NotificationSeverity::Success,
+            NotificationKind::RunFailed | NotificationKind::DeliveryFailed => {
+                NotificationSeverity::Error
+            }
+            NotificationKind::ApprovalRequired
+            | NotificationKind::AuthenticationRequired
+            | NotificationKind::RunBlocked => NotificationSeverity::Warning,
+        };
+        let initial_state = match kind {
+            NotificationKind::RunCompleted
+            | NotificationKind::RunFailed
+            | NotificationKind::DeliveryFailed => NotificationInitialState::Resolved,
+            NotificationKind::ApprovalRequired
+            | NotificationKind::AuthenticationRequired
+            | NotificationKind::RunBlocked => NotificationInitialState::Open,
+        };
+        match inbox
+            .publish(PublishNotificationRequest {
+                id: notification_id,
+                recipient: NotificationRecipient {
+                    tenant_id: scope.tenant_id.clone(),
+                    user_id: user_id.clone(),
+                },
+                kind,
+                severity,
+                source: NotificationSource {
+                    thread_id: Some(scope.thread_id.clone()),
+                    turn_run_id: Some(run_id),
+                    lifecycle_ref,
+                    credential_providers: Vec::new(),
+                },
+                action: NotificationAction::OpenThread {
+                    thread_id: scope.thread_id.clone(),
+                },
+                initial_state,
+                occurred_at: chrono::Utc::now(),
+            })
+            .await
+        {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%error, %run_id, "failed to publish durable Inbox notification");
+                false
+            }
+        }
+    }
+
+    /// Best-effort resolution of the stable notification id derived from a
+    /// run and lifecycle reference. A missing record is intentionally benign.
+    pub(crate) async fn resolve_inbox_notification(
+        &self,
+        user_id: &ironclaw_host_api::ids::UserId,
+        scope: &TurnScope,
+        run_id: TurnRunId,
+        kind: NotificationKind,
+        lifecycle_ref: Option<&str>,
+    ) {
+        let Some(inbox) = self.notification_inbox.as_ref() else {
+            return;
+        };
+        let notification_id = match run_notification_inbox_id(run_id, kind, lifecycle_ref) {
+            Ok(id) => id,
+            Err(error) => {
+                // An unbuildable id means this gate's record can never be
+                // retired, so it is reported rather than passed over.
+                tracing::warn!(%error, %run_id, "invalid durable Inbox notification id");
+                return;
+            }
+        };
+        let result = inbox
+            .resolve(NotificationMutationRequest {
+                recipient: NotificationRecipient {
+                    tenant_id: scope.tenant_id.clone(),
+                    user_id: user_id.clone(),
+                },
+                notification_id,
+                occurred_at: chrono::Utc::now(),
+            })
+            .await;
+        if let Err(error) = result
+            && !matches!(error, NotificationInboxError::NotificationNotFound)
+        {
+            tracing::warn!(%error, %run_id, "failed to resolve durable Inbox notification");
+        }
+    }
+
     /// Best-effort source-routed system notice on `conversation`. Failures
     /// are logged, never propagated — a notice must not break the flow that
-    /// raised it.
+    /// raised it. Delivered publicly; see [`Self::post_notice_with_visibility`]
+    /// for a notice that should reach only one external actor.
     pub(crate) async fn post_notice(
         &self,
         intent: DeliveryIntent,
@@ -400,6 +556,31 @@ impl RunDeliveryServices {
         conversation: &ExternalConversationRef,
         text: &str,
         notice_ref: String,
+    ) -> Option<DeliveredChannelMessage> {
+        self.post_notice_with_visibility(
+            intent,
+            scope,
+            run_id,
+            conversation,
+            text,
+            notice_ref,
+            OutboundVisibility::Public,
+        )
+        .await
+    }
+
+    /// [`Self::post_notice`] with an explicit visibility request.
+    // arch-exempt: too_many_args, needs a notice-request bundle, which would duplicate NoticeDeliveryRequest one layer up, plan #7681
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn post_notice_with_visibility(
+        &self,
+        intent: DeliveryIntent,
+        scope: TurnScope,
+        run_id: Option<TurnRunId>,
+        conversation: &ExternalConversationRef,
+        text: &str,
+        notice_ref: String,
+        visibility: OutboundVisibility,
     ) -> Option<DeliveredChannelMessage> {
         match self
             .coordinator
@@ -412,6 +593,7 @@ impl RunDeliveryServices {
                 parts: vec![OutboundPart::Text(text.to_string())],
                 extension_id: &self.extension_id,
                 notice_ref,
+                visibility,
             })
             .await
         {
@@ -471,6 +653,7 @@ impl RunDeliveryServices {
                 }],
                 extension_id,
                 notice_ref,
+                visibility: OutboundVisibility::Public,
             })
             .await
         {
@@ -526,6 +709,7 @@ impl RunDeliveryServices {
                 }],
                 extension_id: &self.extension_id,
                 notice_ref: format!("{run_id}:{seq}:{action_key}-{reaction_key}"),
+                visibility: OutboundVisibility::Public,
             })
             .await
         {
@@ -536,4 +720,21 @@ impl RunDeliveryServices {
             );
         }
     }
+}
+
+/// Lifecycle reference for the actionable block a delivery timeout leaves
+/// behind. Publisher and resolver must derive the same stable id from it, so
+/// it is named once rather than spelled at each site.
+pub(crate) const TIMEOUT_LIFECYCLE_REF: &str = "timeout";
+
+pub(crate) fn run_notification_inbox_id(
+    run_id: TurnRunId,
+    kind: NotificationKind,
+    lifecycle_ref: Option<&str>,
+) -> Result<NotificationId, NotificationInboxError> {
+    let kind = kind.stable_key();
+    let lifecycle_key = lifecycle_ref
+        .map(|value| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, value.as_bytes()).to_string())
+        .unwrap_or_else(|| "run".to_string());
+    NotificationId::new(format!("run:{run_id}:{kind}:{lifecycle_key}"))
 }

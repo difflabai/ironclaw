@@ -1,8 +1,42 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "vitest";
 import vm from "node:vm";
+
+import type { DynamicTestOptions } from "../../test-support/dynamic-test-types";
+
+const sharedPanelTabs = [
+  ["./components/registry-tab.tsx", 2],
+  ["./components/channels-tab.tsx", 2],
+  ["./components/tools-tab.tsx", 3],
+] as const;
+
+test("standard extension tab containers use the shared Panel component", () => {
+  for (const [relativePath, expectedPanelCount] of sharedPanelTabs) {
+    const source = readFileSync(new URL(relativePath, import.meta.url), "utf8");
+
+    assert.doesNotMatch(
+      source,
+      /\bv2-panel\b/,
+      `${relativePath} must not use the legacy panel styling shim`,
+    );
+    assert.match(
+      source,
+      /import \{ Panel \} from "\.\.\/\.\.\/\.\.\/design-system\/primitives";/,
+      `${relativePath} must import the shared Panel component`,
+    );
+    assert.match(
+      source,
+      /<Panel(?:\s|>)/,
+      `${relativePath} must render the shared Panel component`,
+    );
+    assert.equal(
+      source.match(/<Panel(?:\s|>)/g)?.length,
+      expectedPanelCount,
+      `${relativePath} must use Panel for every standard container`,
+    );
+  }
+});
 
 function extensionsPageSourceForTest() {
   const source = readFileSync(new URL("./extensions-page.tsx", import.meta.url), "utf8");
@@ -11,7 +45,7 @@ function extensionsPageSourceForTest() {
     if (line.startsWith("import ")) continue;
     lines.push(line.replace(/^export function /, "function "));
   }
-  return `${lines.join("\n")}\nglobalThis.__testExports = { ExtensionsPage, CatalogErrorBanner };`;
+  return `${lines.join("\n")}\nglobalThis.__testExports = { ExtensionsPage, CatalogErrorBanner, ActionNotice };`;
 }
 
 function visit(node, fn) {
@@ -41,14 +75,23 @@ function componentProps(root, component) {
   return props;
 }
 
-function renderExtensionsPage(tab, extensionState = {}) {
+function renderExtensionsPage(
+  tab,
+  extensionState: DynamicTestOptions = {},
+  { isAdmin = false }: DynamicTestOptions = {},
+): DynamicTestOptions {
   const hookValues = [];
   let hookCursor = 0;
   const removeCalls = [];
+  const timers = [];
   function ConfirmDialog() {}
   function ConfigureModal() {}
   function CustomMcpRegistrationModal() {}
+  function InlineNotice() {}
+  function PageScroll() {}
+  function PageStack() {}
   function RegistryTab() {}
+  function Skeleton() {}
   const translations = {
     "ext.catalog.loadErrorTitle": "Extension catalog unavailable",
     "ext.catalog.loadErrorDesc": "The extension catalog could not be loaded.",
@@ -58,8 +101,7 @@ function renderExtensionsPage(tab, extensionState = {}) {
     "ext.catalog.retry": "Retry",
     "ext.catalog.retrying": "Retrying…",
   };
-  const context = {
-    ActionToast() {},
+  const context: vm.Context = {
     ChannelsTab() {},
     ConfirmDialog,
     ConfigureModal,
@@ -68,10 +110,26 @@ function renderExtensionsPage(tab, extensionState = {}) {
       activeElement: null,
       querySelectorAll: () => [],
     },
+    clearTimeout: (timerId) => {
+      const timer = timers.find((candidate) => candidate.id === timerId);
+      if (timer) timer.cleared = true;
+    },
+    setTimeout: (callback, delay) => {
+      const timer = { id: timers.length + 1, callback, delay, cleared: false };
+      timers.push(timer);
+      return timer.id;
+    },
+    InlineNotice,
     ToolsTab() {},
     Navigate() {},
+    PageScroll,
+    PageStack,
     React: {
       useCallback: (fn) => fn,
+      // Identity-stable memoization is not what this harness measures; it
+      // renders once per assertion, so evaluating the factory is equivalent.
+      useMemo: (factory) => factory(),
+      useEffect: (effect) => effect(),
       useRef: (initial) => {
         const index = hookCursor;
         hookCursor += 1;
@@ -92,10 +150,23 @@ function renderExtensionsPage(tab, extensionState = {}) {
       },
     },
     RegistryTab,
+    Skeleton,
     globalThis: {},
     html(strings, ...values) {
       return { strings: Array.from(strings), values };
     },
+    // The setup-link landing (`?configure=&setup=`) is covered end to end in
+    // `hooks/useSetupLanding.test.tsx`; this harness only needs the page to
+    // render when no link was followed.
+    useExtensionSetupLanding: () => ({ setupPath: null, clearSetupPath() {} }),
+    // The real mapping, not a stub: the page hands these to the landing hook
+    // and to `ConfigureModal`, and passing raw API items is exactly the wiring
+    // bug that let the deep link open nothing on a live deployment.
+    configureRequest: (extension) => ({
+      ...extension,
+      packageRef: extension.package_ref,
+      displayName: extension.display_name || extension.package_ref?.id || "",
+    }),
     useExtensions: () => ({
       status: {},
       channels: [],
@@ -128,15 +199,18 @@ function renderExtensionsPage(tab, extensionState = {}) {
   vm.runInNewContext(extensionsPageSourceForTest(), context);
   const render = () => {
     hookCursor = 0;
-    return context.globalThis.__testExports.ExtensionsPage();
+    return context.globalThis.__testExports.ExtensionsPage({ isAdmin });
   };
   return {
     ...context,
     removeCalls,
+    timers,
     render,
+    ActionNotice: context.globalThis.__testExports.ActionNotice,
     CatalogErrorBanner: context.globalThis.__testExports.CatalogErrorBanner,
     ConfigureModal,
     CustomMcpRegistrationModal,
+    InlineNotice,
     rendered: render(),
   };
 }
@@ -337,6 +411,7 @@ test("ExtensionsPage restores install focus to a registry-only installed card", 
   );
 });
 
+
 test("custom MCP Done closes registration without opening configure", () => {
   const harness = renderExtensionsPage("registry");
   const [registration] = componentProps(
@@ -388,6 +463,8 @@ test("ExtensionsPage replaces a failed registry with a retryable error banner", 
   assert.match(text, /Extension catalog unavailable/);
   assert.match(text, /The extension catalog could not be loaded\./);
   assert.match(text, /Retry/);
+  assert.match(text, /tone="danger"/);
+  assert.match(text, /role="alert"/);
   assert.doesNotMatch(text, /Registry is empty/);
 });
 
@@ -412,7 +489,7 @@ test("ExtensionsPage keeps installed channels visible when only the registry fai
     CatalogErrorBanner({ isCatalogError: true, isRefetching: false, onRetry: refetch }),
   );
   assert.match(text, /Extension catalog unavailable/);
-  assert.match(text, /--v2-danger-text/);
+  assert.match(text, /tone="danger"/);
   assert.doesNotMatch(text, /Some extension data is unavailable/);
 });
 
@@ -437,8 +514,32 @@ test("ExtensionsPage keeps the registry visible when installed-extension enrichm
   assert.equal(bannerProps.isCatalogError, false);
   assert.match(text, /Some extension data is unavailable/);
   assert.match(text, /The available extension data is shown/);
-  assert.match(text, /--v2-warning-text/);
+  assert.match(text, /tone="warning"/);
   assert.doesNotMatch(text, /Extension catalog unavailable/);
+});
+
+test("ExtensionsPage keeps action feedback dismissal and automatic timeout in the caller", () => {
+  let dismissals = 0;
+  const harness = renderExtensionsPage("registry");
+  const notice = harness.ActionNotice({
+    result: { type: "error", message: "Install failed" },
+    onDismiss: () => {
+      dismissals += 1;
+    },
+  });
+  const text = templateText(notice);
+  const [noticeProps] = componentProps(notice, harness.InlineNotice);
+
+  assert.match(text, /tone="danger"/);
+  assert.match(text, /role="alert"/);
+  assert.match(text, /Install failed/);
+  assert.equal(typeof noticeProps.onDismiss, "function");
+  noticeProps.onDismiss();
+  assert.equal(dismissals, 1);
+  assert.equal(harness.timers.length, 1);
+  assert.equal(harness.timers[0].delay, 4000);
+  harness.timers[0].callback();
+  assert.equal(dismissals, 2);
 });
 
 test("ExtensionsPage blocks installed tabs when the installed-extension query fails", () => {

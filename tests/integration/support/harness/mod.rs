@@ -54,8 +54,7 @@ use ironclaw_host_api::{
 };
 use ironclaw_host_runtime::HostRuntime;
 use ironclaw_loop_contracts::{
-    AgentLoopHostError, AgentLoopHostErrorKind, LoopCapabilityPort, LoopHostMilestoneSink,
-    LoopRequest, LoopRunContext,
+    AgentLoopHostError, AgentLoopHostErrorKind, LoopCapabilityPort, LoopRequest, LoopRunContext,
 };
 use ironclaw_loop_host::{
     CapabilityResolveError, CapabilitySurfaceProfileResolver, LoopCapabilityPortFactory,
@@ -174,7 +173,7 @@ impl HarnessCapabilityMode {
     /// doc (#5886).
     pub(crate) fn into_parts(
         self,
-        milestone_sink: Arc<ironclaw_loop_contracts::InMemoryLoopHostMilestoneSink>,
+        milestone_sink: Arc<dyn ironclaw_loop_contracts::LoopHostMilestoneSink>,
         turn_thread_service: Arc<dyn ironclaw_threads::SessionThreadService>,
         process_system: ironclaw_turn_runner::runtime::ProcessRuntimeSystem,
         trajectory_observer: Option<Arc<dyn ironclaw_composition::RebornTrajectoryObserver>>,
@@ -490,6 +489,53 @@ impl HostRuntimeCapabilityHarness {
         .await
     }
 
+    /// Seed a Configured credential account directly through
+    /// `CredentialAccountService::create_account`, WITH real secret material,
+    /// bypassing the manual-token setup/submit flow entirely.
+    ///
+    /// [`Self::seed_credential_account_with_material`] routes through
+    /// `request_manual_token_setup`/`submit_manual_token`, which is the
+    /// production path for a `method = "manual_token"` auth recipe. A
+    /// provider whose declared auth method is something else (e.g.
+    /// Telegram's `device_link`) has no such recipe to resolve, so that path
+    /// is not the right seed for it. This is the direct seed
+    /// `RuntimeExtensionActivationCredentialGate::missing_requirements`
+    /// (`ironclaw_extension_host::extension_activation_credentials`) actually
+    /// reads at selection time — the same shape
+    /// `ironclaw_extension_manager`'s crate-tier lifecycle tests use
+    /// (`seed_configured_account_with_scopes`) — for a caller-satisfied
+    /// requirement check that does not depend on the provider's setup kind.
+    pub(crate) async fn seed_configured_credential_account(
+        &self,
+        scope: &ResourceScope,
+        provider: &str,
+        label: &str,
+    ) -> HarnessResult<()> {
+        let product_auth = self
+            .product_auth
+            .as_ref()
+            .ok_or("harness missing local-dev product auth (not built via new_with_options)")?;
+        product_auth
+            .credential_account_service()
+            .create_account(NewCredentialAccount {
+                scope: AuthProductScope::credential_owner(scope, AuthSurface::Api),
+                provider: AuthProviderId::new(provider)?,
+                label: CredentialAccountLabel::new(label)?,
+                status: CredentialAccountStatus::Configured,
+                ownership: CredentialOwnership::UserReusable,
+                owner_extension: None,
+                granted_extensions: Vec::new(),
+                access_secret: Some(ironclaw_host_api::ids::SecretHandle::new(format!(
+                    "itest-{provider}-configured-token"
+                ))?),
+                refresh_secret: None,
+                scopes: Vec::new(),
+            })
+            .await
+            .map_err(|error| format!("direct configured-account seed failed: {error:?}"))?;
+        Ok(())
+    }
+
     /// The composed product-auth bundle — the same `Arc` production assembly
     /// attached the device-link driver to, so an integration scenario drives
     /// the real seam rather than a harness-built twin.
@@ -744,6 +790,7 @@ impl HostRuntimeCapabilityHarness {
             fixture_extension_dirs,
             native_extension_factories,
             channel_extension_bindings,
+            session_reply_channel,
             extra_first_party_bundles,
             recording_network_egress,
             google_oauth_backend_for_test,
@@ -842,7 +889,9 @@ impl HostRuntimeCapabilityHarness {
             input = input.with_native_extension_factories(native_extension_factories);
         }
         if !channel_extension_bindings.is_empty() {
-            input = input.with_channel_extension_bindings(channel_extension_bindings);
+            input = input
+                .with_channel_extension_bindings(channel_extension_bindings)
+                .with_session_reply_channel(session_reply_channel);
         }
         if has_fixture_extensions {
             // Fixture packages model HOST-BUNDLED extensions (overview §8), so
@@ -870,6 +919,12 @@ impl HostRuntimeCapabilityHarness {
                 input.with_vendor_oauth_client(ironclaw_auth::GOOGLE_PROVIDER_ID, google_client);
         }
         let mut runtime_input = RebornRuntimeInput::from_build_input(input);
+        // The harness's runs execute on the test group's own turn runtime,
+        // not this composed runtime's, so the coordinator's ONE reply
+        // publication start must carry the group's kernel handles — the
+        // group wires it (channel-host-for-test or the builder helper)
+        // instead of the build.
+        ironclaw_composition::test_support::defer_reply_publication_for_test(&mut runtime_input);
         if workspace_scoped_per_caller {
             // The same raise `serve` applies unconditionally: agent tool
             // grants, approval leases, and attachment handles resolve the
@@ -1085,7 +1140,7 @@ impl HostRuntimeCapabilityHarness {
 
     pub(crate) fn capability_factory(
         self: &Arc<Self>,
-        milestone_sink: Arc<ironclaw_loop_contracts::InMemoryLoopHostMilestoneSink>,
+        milestone_sink: Arc<dyn ironclaw_loop_contracts::LoopHostMilestoneSink>,
         trajectory_observer: Option<Arc<dyn ironclaw_composition::RebornTrajectoryObserver>>,
     ) -> Arc<dyn LoopCapabilityPortFactory> {
         Arc::new(HostRuntimeHarnessCapabilityPortFactory {
@@ -1215,7 +1270,6 @@ impl HostRuntimeCapabilityHarness {
         ironclaw_composition::test_support::rebind_standalone_trigger_source_turn_state_for_test(
             runtime,
             process_system.lifecycle(),
-            Arc::new(process_system.agent_turn_runtime()),
         )
         .map_err(Into::into)
     }
@@ -1795,7 +1849,7 @@ impl HostRuntimeCapabilityHarness {
     pub(crate) async fn create_recording_capability_port(
         self: &Arc<Self>,
         run_context: &LoopRunContext,
-        milestone_sink: &Arc<ironclaw_loop_contracts::InMemoryLoopHostMilestoneSink>,
+        milestone_sink: &Arc<dyn ironclaw_loop_contracts::LoopHostMilestoneSink>,
         trajectory_observer: Option<Arc<dyn ironclaw_composition::RebornTrajectoryObserver>>,
         surface_policy: ironclaw_host_api::capability_surface::CapabilitySurfacePolicy,
     ) -> Result<Arc<dyn LoopCapabilityPort>, AgentLoopHostError> {
@@ -2003,6 +2057,7 @@ impl HostRuntimeCapabilityHarness {
             .collect();
         let parts = ironclaw_composition::test_support::RefreshingCapabilityPortTestParts {
             runtime: self.runtime.lock().unwrap().clone(),
+            process_backend: ironclaw_host_api::runtime_policy::ProcessBackendKind::LocalHost,
             run_context: run_context.clone(),
             surface_policy,
             fallback_user_id: dispatch_user,
@@ -2022,7 +2077,7 @@ impl HostRuntimeCapabilityHarness {
             system_extensions_lifecycle_mounts: self.mounts.clone(),
             input_resolver,
             result_writer,
-            milestone_sink: milestone_sink.clone() as Arc<dyn LoopHostMilestoneSink>,
+            milestone_sink: milestone_sink.clone(),
             skill_activation_source: self.skill_activation_source.clone(),
             project_service,
             // result_read (durable tool-result projection seam, issue
@@ -2055,6 +2110,7 @@ impl HostRuntimeCapabilityHarness {
             extension_management: self.reborn_services.as_ref().and_then(|services| {
                 ironclaw_composition::test_support::build_extension_management_for_test(services)
             }),
+            extension_surface_override: None,
             outbound_preferences_service,
             outbound_preference_write_requires_approval,
             tool_permission_overrides,
@@ -2103,6 +2159,12 @@ impl HostRuntimeCapabilityHarness {
     /// request persists under the capability user, and the run never verifies.
     pub(crate) fn with_user_id(mut self, user_id: UserId) -> Self {
         self.user_id = user_id;
+        self
+    }
+
+    /// Use the same durable capability-result IO that production composes.
+    pub(crate) fn with_durable_capability_io(mut self) -> Self {
+        self.durable_capability_io_requested = true;
         self
     }
 

@@ -1,4 +1,3 @@
-// @ts-nocheck
 import React from "react";
 import { useLocation } from "react-router";
 import { useT } from "../../lib/i18n";
@@ -78,6 +77,12 @@ function getAuthDeviceLinkCard() {
  * telemetry) if slow links make the re-flicker noticeable. */
 const THREAD_STATE_CLEAR_GRACE_MS = 1500;
 
+type ChatComposerOptions = {
+  images?: unknown[];
+  attachments?: unknown[];
+  displayContent?: string;
+};
+
 function pendingOnboardingLabel(onboarding) {
   // Single source of channel display names (lib/channel-connection-events.ts) so
   // the composer notice and the pairing-card title can't drift in casing.
@@ -108,6 +113,8 @@ export function Chat({
   gatewayStatus,
   regressionArtifactExportEnabled = false,
   globalAutoApproveEnabled = false,
+  pendingRenderedNotification = null,
+  onNotificationRendered = null,
   onConnectionStatusChange,
 }) {
   const t = useT();
@@ -201,6 +208,27 @@ export function Chat({
     activeThreadIsProcessing ||
     activeThreadHasGate ||
     activeThreadHasOnboarding;
+  const pendingCompletionRendered = React.useMemo(() => {
+    if (
+      !pendingRenderedNotification ||
+      pendingRenderedNotification.threadId !== activeThreadId
+    ) {
+      return false;
+    }
+    return messages.some(
+      (message) =>
+        message.role === "assistant" &&
+        message.isFinalReply === true &&
+        message.turnRunId === pendingRenderedNotification.turnRunId,
+    );
+  }, [activeThreadId, messages, pendingRenderedNotification]);
+  React.useEffect(() => {
+    if (!pendingCompletionRendered || !pendingRenderedNotification) return;
+    onNotificationRendered?.({
+      threadId: pendingRenderedNotification.threadId,
+      turnRunId: pendingRenderedNotification.turnRunId,
+    });
+  }, [onNotificationRendered, pendingCompletionRendered, pendingRenderedNotification]);
   // Don't show the landing composer when history failed to load — show the
   // error banner instead so the user is not misled into thinking the thread
   // is empty.
@@ -261,7 +289,10 @@ export function Chat({
       !activeThreadHasOnboarding
   );
   const handleSend = React.useCallback(
-    async (content, { images = [], attachments = [], displayContent } = {}) => {
+    async (
+      content: string,
+      { images = [], attachments = [], displayContent }: ChatComposerOptions = {},
+    ) => {
       if (activeThreadHasGate) {
         throw new Error(approvalSubmitWarning);
       }
@@ -346,6 +377,18 @@ export function Chat({
       await handleSend(text);
     },
     [composerSendDisabled, handleSend, setSuggestions]
+  );
+
+  // Starting an OOBE suggestion is a server-side operation: the backend creates
+  // the suggestion's own thread and submits its turn through the normal
+  // ProductSurface path, then returns the binding. The browser only navigates
+  // to the thread it is handed — it does not inject the prompt itself.
+  const handleOpenSuggestionThread = React.useCallback(
+    (threadId) => {
+      if (!threadId || !onSelectThread) return;
+      onSelectThread(threadId, { replace: true });
+    },
+    [onSelectThread]
   );
 
   const handleCancelRun = React.useCallback(
@@ -444,8 +487,8 @@ export function Chat({
         {showLanding &&
         (
           <EmptyState
-            onSuggestion={handleSuggestion}
             onSend={handleSend}
+            onOpenThread={handleOpenSuggestionThread}
             commands={activeThreadId ? chatCommands : []}
             disabled={false}
             sendDisabled={composerSendDisabled}

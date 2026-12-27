@@ -31,7 +31,8 @@
         "language": "en",
         "tabs": [
           {
-            "tab": " ",
+            "tab": "Docs",
+            "icon": "book-open",
             "groups": [
               {
                 "group": " ",
@@ -161,6 +162,13 @@
                   }
                 ]
               }
+            ]
+          },
+          {
+            "tab": "Changelog",
+            "icon": "clock-rotate-left",
+            "pages": [
+              "changelog"
             ]
           }
         ]

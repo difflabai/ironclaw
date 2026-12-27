@@ -1,4 +1,3 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import vm from "node:vm";
@@ -32,7 +31,7 @@ function createHarness({ qrResults = [] } = {}) {
     return queue.length > 1 ? queue.shift() : queue[0];
   };
 
-  const context = {
+  const context: vm.Context = {
     Button: "button",
     globalThis: {},
     Date: { now: () => nowMs, parse: (value) => Date.parse(value) },
@@ -55,11 +54,9 @@ function createHarness({ qrResults = [] } = {}) {
       return id;
     },
     clearTimeout: (id) => timers.active.delete(id),
-    QRCode: {
-      toDataURL: async (text) => {
-        qrCalls.push(text);
-        return takeScripted(qrResults, "QRCode.toDataURL");
-      },
+    encodeQr: async (text) => {
+      qrCalls.push(text);
+      return takeScripted(qrResults, "encodeQr");
     },
     React: {
       useState: (initial) => {
@@ -275,4 +272,18 @@ test("LinkPayloadPanel renders a code-only payload without a QR or an open affor
   assert.deepEqual(valuesAfter(rendered, "src="), []);
   assert.deepEqual(valuesAfter(rendered, "href="), []);
   assert.ok(JSON.stringify(rendered).includes("AB-CD-12"));
+});
+
+test("LinkPayloadPanel drops a previous QR while the next one loads", async () => {
+  const oldQr = "data:image/png;base64,OLD";
+  const newQr = "data:image/png;base64,NEW";
+  const harness = createHarness({ qrResults: [oldQr, newQr] });
+  harness.render({ payload: "first" });
+  await tick();
+  assert.deepEqual(valuesAfter(harness.render({ payload: "first" }), "src="), [oldQr]);
+
+  const rotated = harness.render({ payload: "second" });
+  assert.deepEqual(valuesAfter(rotated, "src="), []);
+  await tick();
+  assert.deepEqual(valuesAfter(harness.render({ payload: "second" }), "src="), [newQr]);
 });

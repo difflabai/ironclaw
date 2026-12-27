@@ -11,9 +11,8 @@ use std::{
 use async_trait::async_trait;
 use chrono::Utc;
 use ironclaw_host_api::turn::{
-    AcceptedMessageRef, CapabilityActivityId, IdempotencyKey, LoopGateRef, LoopResultRef,
-    ReplyTargetBindingRef, RunProfileRequest, SanitizedCancelReason, SourceBindingRef, TurnActor,
-    TurnGateRef, TurnRunId, TurnScope,
+    CapabilityActivityId, IdempotencyKey, LoopGateRef, LoopResultRef, RunProfileRequest,
+    SanitizedCancelReason, TurnActor, TurnGateRef, TurnRunId, TurnScope,
 };
 use ironclaw_host_api::{
     ids::{CapabilityId, InvocationId, ProviderToolName, ThreadId},
@@ -30,10 +29,7 @@ use ironclaw_loop_contracts::{
     VisibleCapabilitySurface, resolution, sanitize_model_visible_text,
 };
 use ironclaw_processes::{ProcessInputPayload, ProcessInputRef, ProcessInputSubmission};
-use ironclaw_threads::{
-    AcceptInboundMessageRequest, EnsureThreadRequest, MessageContent, SessionThreadService,
-    ThreadMessageId, ThreadScope,
-};
+use ironclaw_threads::{SessionThreadService, ThreadScope};
 use ironclaw_turns::{
     AgentTurnSpawnTreeRuntimePort, CancelRunRequest, SubmitChildRunRequest, SubmitTurnResponse,
     TurnCoordinator, TurnError, TurnErrorCategory, TurnSpawnTreePort,
@@ -105,6 +101,11 @@ pub fn build_spawn_subagent_parameters_schema(
                 "type": "string",
                 "maxLength": DEFAULT_SUBAGENT_GOAL_MAX_BYTES,
                 "description": "Optional context appended to the child subagent prompt. Runtime enforces a UTF-8 byte budget; maxLength is a provider-facing character-count hint."
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["blocking", "background"],
+                "default": "blocking"
             }
         }
     })
@@ -182,9 +183,10 @@ impl From<SubagentKindId> for String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpawnSubagentMode {
+    #[default]
     Blocking,
     Background,
 }
@@ -196,6 +198,8 @@ pub struct SpawnSubagentArgs {
     pub task: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<String>,
+    #[serde(default)]
+    pub mode: SpawnSubagentMode,
 }
 
 #[derive(Debug, Deserialize)]
@@ -207,28 +211,26 @@ struct SpawnSubagentWireArgs {
     #[serde(default)]
     handoff: Option<String>,
     #[serde(default)]
-    mode: Option<SpawnSubagentWireMode>,
+    mode: Option<SpawnSubagentMode>,
+    /// Decoder-only compatibility for historical direct callers. The strict
+    /// model-facing schema intentionally advertises only canonical `mode`.
     #[serde(default)]
     run_in_background: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SpawnSubagentWireMode {
-    Blocking,
-    Background,
 }
 
 impl TryFrom<SpawnSubagentWireArgs> for SpawnSubagentArgs {
     type Error = AgentLoopHostError;
 
     fn try_from(value: SpawnSubagentWireArgs) -> Result<Self, Self::Error> {
-        if value.run_in_background {
-            return Err(background_subagents_disabled());
-        }
-        if value.mode == Some(SpawnSubagentWireMode::Background) {
-            return Err(background_subagents_disabled());
-        }
+        let mode = match (value.mode, value.run_in_background) {
+            (Some(mode), false) => mode,
+            (None, true) => SpawnSubagentMode::Background,
+            (None, false) => SpawnSubagentMode::Blocking,
+            (Some(SpawnSubagentMode::Background), true) => SpawnSubagentMode::Background,
+            (Some(SpawnSubagentMode::Blocking), true) => {
+                return Err(spawn_mode_conflicts_with_run_in_background());
+            }
+        };
         if value.task.len() > DEFAULT_SUBAGENT_GOAL_MAX_BYTES {
             return Err(spawn_goal_field_too_large("task", value.task.len()));
         }
@@ -241,6 +243,7 @@ impl TryFrom<SpawnSubagentWireArgs> for SpawnSubagentArgs {
             subagent_kind: value.subagent_kind,
             task: value.task,
             handoff: value.handoff,
+            mode,
         })
     }
 }
@@ -267,8 +270,6 @@ pub struct AwaitedChildSetRecord {
     pub child_scope: TurnScope,
     pub child_run_id: TurnRunId,
     pub child_thread_id: ThreadId,
-    pub source_binding_ref: SourceBindingRef,
-    pub reply_target_binding_ref: ReplyTargetBindingRef,
     pub subagent_kind: SubagentKindId,
     pub spawn_capability_id: CapabilityId,
     /// Pins the eventual summary update to the spawn transcript row even when
@@ -911,14 +912,25 @@ impl SubagentSpawnCapabilityPort {
         let child_thread_id =
             ThreadId::new(format!("subagent-{}", child_run_id.as_uuid().simple()))
                 .map_err(invalid_static_ref)?;
-        let mode = SpawnSubagentMode::Blocking;
+        let mode = args.mode;
         // The gate ref is also returned as a `LoopGateRef`; keep the opaque
         // suffix colon-free so it satisfies the model-visible loop ref
         // contract (`gate:<ascii-id>` with only alnum/underscore/dash/dot).
-        let gate_ref = if let Some(gate_ref) = gate_override {
-            gate_ref
-        } else {
-            TurnGateRef::new(format!("gate:subagent-{child_run_id}")).map_err(invalid_static_ref)?
+        // An explicit `gate_override` (e.g. a batch's shared gate) always
+        // wins, blocking or background alike; only an un-overridden spawn
+        // mints a mode-specific ref here.
+        let gate_ref = match gate_override {
+            Some(gate_ref) => gate_ref,
+            None => match mode {
+                SpawnSubagentMode::Blocking => {
+                    TurnGateRef::new(format!("gate:subagent-{child_run_id}"))
+                        .map_err(invalid_static_ref)?
+                }
+                SpawnSubagentMode::Background => {
+                    TurnGateRef::new(format!("gate:subagent-bg-{child_run_id}"))
+                        .map_err(invalid_static_ref)?
+                }
+            },
         };
         let payload = spawn_result_payload(
             child_run_id,
@@ -943,32 +955,20 @@ impl SubagentSpawnCapabilityPort {
             .await?;
         let result_ref = write_result.result_ref;
         compensation.result_written = Some(result_ref.clone());
-        let child_thread = self
-            .deps
-            .thread_service
-            .ensure_thread(EnsureThreadRequest {
-                scope: child_scope.clone(),
-                thread_id: Some(child_thread_id.clone()),
-                created_by_actor_id: format!("subagent:{}", self.run_context.run_id),
-                title: Some("Subagent".to_string()),
-                metadata_json: Some(child_thread_metadata(SubagentThreadMetadata {
-                    kind: SubagentThreadKind::Subagent,
-                    parent_run_id: self.run_context.run_id,
-                    parent_thread_id: self.run_context.thread_id.clone(),
-                    tree_root_run_id: tree_root,
-                    child_run_id,
-                    subagent_kind: definition.subagent_kind.clone(),
-                    mode,
-                    result_ref: result_ref.clone(),
-                    spawn_provider_call_id: Some(provider_call_id.clone()),
-                    handoff: args.handoff.clone(),
-                    parent_run_context: self.run_context.clone(),
-                    gate_ref: gate_ref.clone(),
-                })?),
-            })
-            .await
-            .map_err(map_thread_error)?;
-        compensation.thread_written = Some((child_scope.clone(), child_thread.thread_id.clone()));
+        let child_thread_metadata_json = child_thread_metadata(SubagentThreadMetadata {
+            kind: SubagentThreadKind::Subagent,
+            parent_run_id: self.run_context.run_id,
+            parent_thread_id: self.run_context.thread_id.clone(),
+            tree_root_run_id: tree_root,
+            child_run_id,
+            subagent_kind: definition.subagent_kind.clone(),
+            mode,
+            result_ref: result_ref.clone(),
+            spawn_provider_call_id: Some(provider_call_id.clone()),
+            handoff: args.handoff.clone(),
+            parent_run_context: self.run_context.clone(),
+            gate_ref: gate_ref.clone(),
+        })?;
         // Mirror the parent's own scope ownership mode instead of always
         // defaulting to `ActorFallback`: an `ActorFallback` child scope maps
         // to the system mount, but `has_awaited_child_gate` reads this edge
@@ -980,14 +980,14 @@ impl SubagentSpawnCapabilityPort {
                 child_scope.tenant_id.clone(),
                 Some(child_scope.agent_id.clone()),
                 child_scope.project_id.clone(),
-                child_thread.thread_id.clone(),
+                child_thread_id.clone(),
                 Some(owner_user_id.clone()),
             ),
             None => TurnScope::new(
                 child_scope.tenant_id.clone(),
                 Some(child_scope.agent_id.clone()),
                 child_scope.project_id.clone(),
-                child_thread.thread_id.clone(),
+                child_thread_id.clone(),
             ),
         };
         // Lazy-recovery admission gate (§5.3): refuse to open a new edge onto
@@ -1037,12 +1037,7 @@ impl SubagentSpawnCapabilityPort {
             tree_root_run_id: tree_root,
             child_scope: child_turn_scope.clone(),
             child_run_id,
-            child_thread_id: child_thread.thread_id.clone(),
-            source_binding_ref: source_binding_ref(self.run_context.run_id, child_run_id)?,
-            reply_target_binding_ref: reply_target_binding_ref(
-                self.run_context.run_id,
-                child_run_id,
-            )?,
+            child_thread_id: child_thread_id.clone(),
             subagent_kind: definition.subagent_kind.clone(),
             spawn_capability_id: self.spawn_id.clone(),
             spawn_provider_call_id: Some(provider_call_id),
@@ -1056,31 +1051,39 @@ impl SubagentSpawnCapabilityPort {
             )
         })?;
 
+        // The ONE shared accept door (unbound-turn design §4.2): mints the
+        // child's unbound thread, seeds the task as its rows, and replays
+        // idempotently on an intra-call retry — the synthetic binding/event
+        // ids this path used to fabricate are gone.
         let accepted = self
             .deps
             .thread_service
-            .accept_inbound_message(AcceptInboundMessageRequest {
+            .accept_prepared_context(ironclaw_threads::PreparedContextRequest {
                 scope: child_scope.clone(),
-                thread_id: child_thread.thread_id.clone(),
                 actor_id: actor.user_id.as_str().to_string(),
-                source_binding_id: Some(format!("subagent-source:{child_run_id}")),
-                reply_target_binding_id: Some(format!("subagent-reply:{child_run_id}")),
-                external_event_id: Some(format!("subagent-spawn:{child_run_id}")),
-                content: MessageContent::text(sanitize_model_visible_text(child_initial_message(
-                    &args,
-                ))),
+                system_prompt: String::new(),
+                messages: vec![ironclaw_llm::agent_message::AgentMessage {
+                    role: ironclaw_llm::agent_message::AgentMessageRole::User,
+                    content: vec![ironclaw_llm::agent_message::ContentPart::text(
+                        sanitize_model_visible_text(child_initial_message(&args)),
+                    )],
+                }],
+                declarations:
+                    ironclaw_host_api::prepared_context::PreparedTurnDeclarations::default(),
+                idempotency_key: format!(
+                    "subagent-spawn:{}:{child_run_id}",
+                    self.run_context.run_id
+                ),
+                thread_id: child_thread_id.clone(),
+                title: Some("Subagent".to_string()),
+                metadata_json: Some(child_thread_metadata_json),
             })
             .await
             .map_err(map_thread_error)?;
-        let accepted_message_ref = accepted_message_ref(accepted.message_id)?;
-        let source_binding_ref = source_binding_ref(self.run_context.run_id, child_run_id)?;
-        let reply_target_binding_ref =
-            reply_target_binding_ref(self.run_context.run_id, child_run_id)?;
+        compensation.thread_written = Some((child_scope.clone(), accepted.thread_id.clone()));
         let idempotency_key = idempotency_key(self.run_context.run_id, child_run_id)?;
 
-        let SubmitTurnResponse::Accepted {
-            turn_id, run_id, ..
-        } = self
+        let SubmitTurnResponse::Accepted { run_id, .. } = self
             .deps
             .child_runs
             .submit_child_run(SubmitChildRunRequest {
@@ -1088,10 +1091,9 @@ impl SubagentSpawnCapabilityPort {
                 parent_run_id: self.run_context.run_id,
                 child_scope: child_turn_scope.clone(),
                 actor: actor.clone(),
-                accepted_message_ref,
-                source_binding_ref,
-                reply_target_binding_ref,
+                accepted_message_ref: accepted.accepted_message_ref,
                 requested_run_profile: Some(definition.requested_run_profile),
+                output_contract: None,
                 idempotency_key,
                 received_at: Utc::now(),
                 requested_run_id: Some(child_run_id),
@@ -1103,7 +1105,12 @@ impl SubagentSpawnCapabilityPort {
                     root_process_id: ironclaw_host_api::ids::ProcessId::from_uuid(
                         tree_root.as_uuid(),
                     ),
-                    group_ref: Some(gate_ref.as_str().to_string()),
+                    group_ref: match mode {
+                        SpawnSubagentMode::Blocking => Some(gate_ref.as_str().to_string()),
+                        SpawnSubagentMode::Background => {
+                            Some(format!("bg:{}", self.run_context.thread_id))
+                        }
+                    },
                     metadata: dependency_metadata,
                 }),
                 process_input: Some(process_input),
@@ -1113,30 +1120,30 @@ impl SubagentSpawnCapabilityPort {
         compensation.submitted_child_tree = Some((self.run_context.scope.clone(), tree_root));
         compensation.submitted_child_run = Some((child_turn_scope.clone(), actor.clone(), run_id));
         compensation.edge_written = Some((child_turn_scope.clone(), child_run_id));
-        if let Err(error) = self
-            .deps
-            .thread_service
-            .mark_message_submitted(
-                &child_scope,
-                &child_thread.thread_id,
-                accepted.message_id,
-                turn_id.to_string(),
-                run_id.to_string(),
-            )
-            .await
-        {
-            return Err(map_thread_error(error));
-        }
 
-        let loop_gate_ref = LoopGateRef::new(gate_ref.as_str()).map_err(invalid_static_ref)?;
-        Ok(resolution::await_dependent_run(
-            loop_gate_ref,
-            result_ref,
-            safe_summary("subagent spawned; waiting for completion"),
-            write_result.byte_len,
-            write_result.model_observation,
-        )
-        .resolution)
+        match mode {
+            SpawnSubagentMode::Blocking => {
+                let loop_gate_ref =
+                    LoopGateRef::new(gate_ref.as_str()).map_err(invalid_static_ref)?;
+                Ok(resolution::await_dependent_run(
+                    loop_gate_ref,
+                    result_ref,
+                    safe_summary("subagent spawned; waiting for completion"),
+                    write_result.byte_len,
+                    write_result.model_observation,
+                )
+                .resolution)
+            }
+            SpawnSubagentMode::Background => Ok(resolution::spawned_child_run(
+                child_run_id,
+                result_ref,
+                safe_summary(
+                    "subagent spawned in background; result will arrive as a tagged input",
+                ),
+                write_result.byte_len,
+                write_result.model_observation,
+            )),
+        }
     }
 
     async fn rollback_batch_compensation(&self, compensations: &mut Vec<SpawnCompensationState>) {
@@ -1209,19 +1216,27 @@ impl LoopCapabilityPort for SubagentSpawnCapabilityPort {
                 .register_spawn_provider_tool_call(tool_call, activity_id)
                 .await;
         }
-        self.inner
-            .register_provider_tool_call(RegisterProviderToolCallRequest {
-                tool_call,
-                activity_id,
-            })
-            .await
+        // Chain-boxing: each port delegation is boxed so the stacked
+        // decorator chain never compiles into a single oversized poll
+        // frame (see reborn_integration_model_recovery stack-overflow).
+        Box::pin(
+            self.inner
+                .register_provider_tool_call(RegisterProviderToolCallRequest {
+                    tool_call,
+                    activity_id,
+                }),
+        )
+        .await
     }
 
     async fn visible_capabilities(
         &self,
         request: VisibleCapabilityRequest,
     ) -> Result<VisibleCapabilitySurface, AgentLoopHostError> {
-        let mut surface = self.inner.visible_capabilities(request).await?;
+        // Chain-boxing: each port delegation is boxed so the stacked
+        // decorator chain never compiles into a single oversized poll
+        // frame (see reborn_integration_model_recovery stack-overflow).
+        let mut surface = Box::pin(self.inner.visible_capabilities(request)).await?;
         if !surface
             .descriptors
             .iter()
@@ -1254,7 +1269,10 @@ impl LoopCapabilityPort for SubagentSpawnCapabilityPort {
                 .handle_spawn_with_gate(&request, args, None, provider_call_id)
                 .await;
         }
-        self.inner.invoke_capability(request).await
+        // Chain-boxing: each port delegation is boxed so the stacked
+        // decorator chain never compiles into a single oversized poll
+        // frame (see reborn_integration_model_recovery stack-overflow).
+        Box::pin(self.inner.invoke_capability(request)).await
     }
 
     async fn invoke_capability_batch(
@@ -1387,13 +1405,14 @@ impl LoopCapabilityPort for SubagentSpawnCapabilityPort {
             {
                 index += 1;
             }
-            let inner = self
-                .inner
-                .invoke_capability_batch(LoopRequestBatch {
-                    invocations: request.invocations[start..index].to_vec(),
-                    stop_on_first_suspension: request.stop_on_first_suspension,
-                })
-                .await;
+            // Chain-boxing: each port delegation is boxed so the stacked
+            // decorator chain never compiles into a single oversized poll
+            // frame (see reborn_integration_model_recovery stack-overflow).
+            let inner = Box::pin(self.inner.invoke_capability_batch(LoopRequestBatch {
+                invocations: request.invocations[start..index].to_vec(),
+                stop_on_first_suspension: request.stop_on_first_suspension,
+            }))
+            .await;
             let inner = match inner {
                 Ok(inner) => inner,
                 Err(error) => {
@@ -1496,13 +1515,14 @@ fn spawn_rejected(reason: &'static str) -> Resolution {
 ///
 /// The spawn-args codec decodes MODEL-SUPPLIED JSON, so an
 /// `InvalidInvocation` failure (malformed JSON, schema-violating wire args,
-/// model-correctable rejections like requesting the disabled background mode)
-/// is the model's own mistake: surface it on the `spawn_rejected` `Denied`
-/// channel with the codec's sanitized summary so the model can correct the
-/// call. Propagating it as `Err(AgentLoopHostError)` instead lets the
-/// executor map it to a run-ending `HostUnavailable`, killing the run on
-/// malformed model output. Genuine host faults (input-store outages and every
-/// other error kind) still propagate as errors.
+/// model-correctable rejections like a contradictory `mode`/
+/// `run_in_background` pair) is the model's own mistake: surface it on the
+/// `spawn_rejected` `Denied` channel with the codec's sanitized summary so
+/// the model can correct the call. Propagating it as `Err(AgentLoopHostError)`
+/// instead lets the executor map it to a run-ending `HostUnavailable`,
+/// killing the run on malformed model output. Genuine host faults
+/// (input-store outages and every other error kind) still propagate as
+/// errors.
 fn spawn_input_decode_outcome(error: AgentLoopHostError) -> Result<Resolution, AgentLoopHostError> {
     if error.kind != AgentLoopHostErrorKind::InvalidInvocation {
         return Err(error);
@@ -1515,10 +1535,10 @@ fn spawn_input_decode_outcome(error: AgentLoopHostError) -> Result<Resolution, A
     .resolution)
 }
 
-fn background_subagents_disabled() -> AgentLoopHostError {
+fn spawn_mode_conflicts_with_run_in_background() -> AgentLoopHostError {
     AgentLoopHostError::new(
         AgentLoopHostErrorKind::InvalidInvocation,
-        "background subagents are disabled pending durable completion delivery design (#4147)",
+        "mode: blocking conflicts with run_in_background: true",
     )
 }
 
@@ -1569,28 +1589,6 @@ fn child_initial_message(args: &SpawnSubagentArgs) -> String {
         message.push_str(handoff);
     }
     message
-}
-
-fn accepted_message_ref(
-    message_id: ThreadMessageId,
-) -> Result<AcceptedMessageRef, AgentLoopHostError> {
-    AcceptedMessageRef::new(format!("msg:{message_id}")).map_err(invalid_static_ref)
-}
-
-fn source_binding_ref(
-    parent_run_id: TurnRunId,
-    child_run_id: TurnRunId,
-) -> Result<SourceBindingRef, AgentLoopHostError> {
-    SourceBindingRef::new(format!("subagent-source:{parent_run_id}:{child_run_id}"))
-        .map_err(invalid_static_ref)
-}
-
-fn reply_target_binding_ref(
-    parent_run_id: TurnRunId,
-    child_run_id: TurnRunId,
-) -> Result<ReplyTargetBindingRef, AgentLoopHostError> {
-    ReplyTargetBindingRef::new(format!("subagent-reply:{parent_run_id}:{child_run_id}"))
-        .map_err(invalid_static_ref)
 }
 
 fn idempotency_key(

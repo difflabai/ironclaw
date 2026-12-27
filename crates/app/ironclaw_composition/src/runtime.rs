@@ -34,12 +34,16 @@ use uuid::Uuid;
 
 use ironclaw_assistant::{
     ApprovalBlockedTurnRun, ApprovalInteractionScope, ApprovalInteractionService,
-    ApprovalResolverPort, ApprovalTurnRunLocator, AuthInteractionService,
+    ApprovalNotificationBackfillProcessCommitObserver, ApprovalResolverPort,
+    ApprovalTurnRunLocator, AuthInteractionService, AuthNotificationBackfillProcessCommitObserver,
     DefaultApprovalInteractionService, DefaultAuthInteractionService,
     OutboundPreferencesProductService, PersistentApprovalGranteeResolver,
-    RunStateApprovalInteractionReadModel,
+    ResourceBlockBackfillProcessCommitObserver, RunOutcomeProcessCommitObserver,
+    RunStateApprovalInteractionReadModel, SuggestionsProcessCommitObserver,
 };
-use ironclaw_event_log::{DurableAuditLog, DurableEventLog, RuntimeEvent};
+use ironclaw_event_log::{
+    DurableAuditLog, DurableEventLog, EventError, NonBlockingEventSink, RuntimeEvent,
+};
 use ironclaw_extension_registry::{ExtensionRegistry, SharedExtensionRegistry};
 use ironclaw_filesystem::{CompositeRootFilesystem, ScopedFilesystem};
 use ironclaw_host_api::turn::{
@@ -220,6 +224,7 @@ struct RuntimeStoreParts {
     loop_checkpoint_store: Arc<dyn ironclaw_turns::LoopCheckpointStore>,
     thread_service: Arc<dyn SessionThreadService>,
     event_log: Arc<dyn DurableEventLog>,
+    runtime_event_sink: Arc<dyn NonBlockingEventSink>,
     audit_log: Arc<dyn DurableAuditLog>,
     resource_governor: Arc<dyn ironclaw_resources::ResourceGovernor>,
     budget_gate_store: Arc<dyn ironclaw_resources::BudgetGateStorePort>,
@@ -233,7 +238,8 @@ struct RuntimeStoreParts {
     /// `AwaitEdgeSettler::bind_result_writer` (a deferred-binding trait method
     /// mirroring `bind_coordinator`).
     subagent_await_edge_writer: Arc<dyn AwaitEdgeWriter>,
-    subagent_await_edge_settler: Arc<dyn AwaitEdgeSettler>,
+    subagent_await_edge_resolver: Arc<AwaitEdgeResolver<dyn SessionThreadService>>,
+    subagent_await_edge_store: Arc<AwaitEdgeStore>,
     subagent_await_edge_evidence: Arc<dyn AwaitDependentRunEvidenceStore>,
     trigger_repository: Arc<dyn ironclaw_triggers::TriggerRepository>,
     /// Process lifecycle source for trigger active-run lookup. Every substrate
@@ -250,6 +256,7 @@ fn runtime_store_parts(services: &RebornRuntimeStores) -> RuntimeStoreParts {
     let budget_gate_store = Arc::clone(&services.budget_gate_store);
     let broadcast_budget_event_sink = Arc::clone(&services.broadcast_budget_event_sink);
     let event_log = Arc::clone(&services.event_log);
+    let runtime_event_sink = Arc::clone(&services.runtime_event_sink);
     let audit_log = Arc::clone(&services.audit_log);
     let admin_secret_provisioner = Arc::clone(&services.admin_secret_provisioner);
     let project_service = Arc::clone(&services.project_service);
@@ -260,7 +267,12 @@ fn runtime_store_parts(services: &RebornRuntimeStores) -> RuntimeStoreParts {
         processes.checkpoints(),
     )) as Arc<dyn ironclaw_turns::LoopCheckpointStore>;
 
-    let (subagent_await_edge_writer, subagent_await_edge_settler, subagent_await_edge_evidence) = {
+    let (
+        subagent_await_edge_writer,
+        subagent_await_edge_resolver,
+        subagent_await_edge_evidence,
+        subagent_await_edge_store,
+    ) = {
         let store = Arc::new(AwaitEdgeStore::new(processes.dependencies()));
         let resolver = Arc::new(AwaitEdgeResolver::new_unbound_deferred_result_writer(
             Arc::clone(&store),
@@ -273,8 +285,9 @@ fn runtime_store_parts(services: &RebornRuntimeStores) -> RuntimeStoreParts {
         ));
         (
             driver as Arc<dyn AwaitEdgeWriter>,
-            resolver as Arc<dyn AwaitEdgeSettler>,
-            store as Arc<dyn AwaitDependentRunEvidenceStore>,
+            resolver,
+            Arc::clone(&store) as Arc<dyn AwaitDependentRunEvidenceStore>,
+            store,
         )
     };
 
@@ -285,12 +298,14 @@ fn runtime_store_parts(services: &RebornRuntimeStores) -> RuntimeStoreParts {
         loop_checkpoint_store,
         thread_service,
         event_log,
+        runtime_event_sink,
         audit_log,
         resource_governor,
         budget_gate_store,
         broadcast_budget_event_sink,
         subagent_await_edge_writer,
-        subagent_await_edge_settler,
+        subagent_await_edge_resolver,
+        subagent_await_edge_store,
         subagent_await_edge_evidence,
         trigger_repository: Arc::clone(&services.trigger_repository),
         admin_secret_provisioner,
@@ -392,6 +407,8 @@ mod outbound_delivery_tests;
 mod production;
 mod runtime_turn_scheduler;
 mod skills;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod subagent_delivery_test_support;
 #[cfg(feature = "test-support")]
 #[path = "runtime/test_support.rs"]
 mod test_support;
@@ -524,6 +541,8 @@ pub enum RebornRuntimeError {
     SkillExecution(String),
     #[error("user sandbox shutdown failed: {0}")]
     UserSandboxShutdown(#[source] RuntimeProcessError),
+    #[error("runtime event flush failed: {0}")]
+    RuntimeEventFlush(#[source] EventError),
 }
 
 impl From<TurnError> for RebornRuntimeError {
@@ -568,6 +587,17 @@ pub(crate) struct OutboundTestStores {
 /// `RebornRuntime` is the single user-facing handle returned by
 /// [`build_reborn_runtime`]. Downstream code never reaches into the substrate
 /// or worker machinery: it talks to the runtime through task-level methods.
+pub(crate) struct SubagentDeliveryRuntime {
+    pub(crate) input_queue:
+        Arc<ironclaw_loop_host::FilesystemHostInputQueue<CompositeRootFilesystem>>,
+    // These handles are retained by the composed runtime so the test-support
+    // view can drive the same resolver/store that production wiring uses. The
+    // production runtime reaches them through the bound runner graph; the
+    // underscore names make that intentional ownership explicit to clippy.
+    pub(crate) _resolver: Arc<AwaitEdgeResolver<dyn SessionThreadService>>,
+    pub(crate) _store: Arc<AwaitEdgeStore>,
+}
+
 pub struct RebornRuntime {
     pub(crate) host_runtime: Arc<dyn HostRuntime>,
     user_sandbox_process_port: Option<Arc<ironclaw_host_runtime::UserSandboxProcessPort>>,
@@ -577,12 +607,16 @@ pub struct RebornRuntime {
     pub(crate) extension_lifecycle_surface_context: LifecycleProductSurfaceContext,
     pub(crate) secret_store: Arc<dyn SecretStorePort>,
     pub(crate) scoped_filesystem: Arc<ScopedFilesystem<CompositeRootFilesystem>>,
+    pub(crate) suggestions_store: Arc<dyn ironclaw_assistant::SuggestionsStore>,
     pub(crate) llm_config_service: Option<Arc<ironclaw_operator::RebornLlmConfigService>>,
     pub(crate) admin_secret_provisioner: Arc<dyn ironclaw_assistant::AdminSecretProvisioner>,
     pub(crate) project_service:
         Arc<dyn ironclaw_product_contracts::project_service::ProjectService>,
     pub(crate) diagnostic_store: Arc<dyn ironclaw_assistant::inspector_store::DiagnosticStorePort>,
     pub(crate) trigger_repository: Arc<dyn ironclaw_triggers::TriggerRepository>,
+    /// Late-bound manual-fire runner shared by product automation actions and
+    /// the scheduler so both surfaces execute through the same worker graph.
+    pub(crate) trigger_manual_fire_runner: Arc<dyn ironclaw_triggers::TriggerManualFireRunner>,
     #[cfg(any(test, feature = "test-support"))]
     #[allow(
         dead_code,
@@ -595,13 +629,6 @@ pub struct RebornRuntime {
     >,
     /// Sibling rebindable slot for the trigger delivery-target service; the
     /// test-support repoint seam swaps both slots together.
-    #[cfg(any(test, feature = "test-support"))]
-    #[allow(
-        dead_code,
-        reason = "held for test-support rebinding after runtime construction"
-    )]
-    pub(crate) trigger_source_turn_state:
-        Arc<std::sync::RwLock<Arc<dyn ironclaw_turns::AgentTurnRuntimePort>>>,
     pub(crate) broadcast_budget_event_sink: Arc<ironclaw_resources::BroadcastBudgetEventSink>,
     pub(crate) external_tool_catalog: Arc<dyn ExternalToolCatalog>,
     pub(crate) persistent_approval_policies: Arc<ComposedPersistentApprovalPolicyStore>,
@@ -626,18 +653,25 @@ pub struct RebornRuntime {
     pub(crate) session_channel_directory:
         Arc<dyn ironclaw_product_contracts::session_ingress::SessionChannelDirectory>,
     pub(crate) session_channel_extension_id: Option<String>,
+    /// Boot-time reply-publication recovery sweep, owned so shutdown stops
+    /// it before releasing publication leases.
+    pub(crate) reply_publication_recovery: Option<tokio::task::JoinHandle<()>>,
     /// The deployment's single workspace scoping decision, carried so the WebUI
     /// attachment handle addresses the same subtree as agent tool writes.
     pub(crate) workspace_mount_policy: crate::runtime_mounts::WorkspaceMountPolicy,
     pub(crate) system_extensions_lifecycle_mounts: MountView,
     pub(crate) outbound_preferences: Arc<dyn CommunicationPreferenceRepository>,
+    pub(crate) notification_inbox: Arc<dyn ironclaw_notifications::NotificationInboxStorePort>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) outbound_state: OutboundTestStores,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) triggered_run_delivery: Arc<dyn ironclaw_outbound::TriggeredRunDeliveryStore>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) delivered_gate_routes: Arc<dyn ironclaw_outbound::DeliveredGateRouteStore>,
-    #[cfg(any(test, feature = "test-support"))]
+    /// The delivery coordinator (present exactly when channel egress is
+    /// configured). It owns reply publication; shutdown hands held
+    /// publication leases back so another publisher can resume open replies
+    /// at once.
     pub(crate) delivery_coordinator: Option<Arc<ironclaw_assistant::DeliveryCoordinator>>,
     pub(crate) channel_facade_slot:
         Arc<std::sync::OnceLock<Arc<dyn ironclaw_auth::ChannelConnectionService>>>,
@@ -683,7 +717,7 @@ pub struct RebornRuntime {
     pub(crate) _process_gate_query_source: Arc<dyn ProcessGateQuerySource<Error = TurnError>>,
     turn_tree_store: Arc<dyn AgentTurnSpawnTreeRuntimePort>,
     thread_service: Arc<dyn SessionThreadService>,
-    input_enqueue: Arc<dyn ironclaw_loop_host::HostInputEnqueuePort>,
+    pub(crate) subagent_delivery: SubagentDeliveryRuntime,
     thread_scope: ThreadScope,
     turn_scheduler: RuntimeTurnScheduler,
     trigger_poller_handle: Option<TriggerPollerRuntimeHandle>,
@@ -711,7 +745,7 @@ pub struct RebornRuntime {
     auth_interaction_service: Arc<dyn AuthInteractionService>,
     #[cfg(any(test, feature = "test-support"))]
     interaction_service_test_parts: Option<InteractionServiceTestParts>,
-    webui_event_log: Arc<dyn DurableEventLog>,
+    runtime_event_sink: Arc<dyn NonBlockingEventSink>,
     default_run_profile_id: String,
     send_locks: Mutex<HashMap<ConversationId, Arc<Mutex<()>>>>,
     #[cfg(feature = "test-support")]
@@ -1141,6 +1175,10 @@ impl RebornRuntime {
             .unwrap_or_default()
     }
 
+    /// The runtime's delivery coordinator. Tests only: an integration harness
+    /// that wires its own run-delivery observer shares it so one publication
+    /// owns each run's answer; production wiring receives the coordinator
+    /// through the factory, never through this accessor.
     #[cfg(any(test, feature = "test-support"))]
     pub fn delivery_coordinator(&self) -> Option<Arc<ironclaw_assistant::DeliveryCoordinator>> {
         self.delivery_coordinator.clone()
@@ -1156,6 +1194,7 @@ impl RebornRuntime {
             turn_coordinator,
             identity,
             run_delivery_settings,
+            reply_projection,
         } = wiring;
         let attachment_filesystem = self.read_write_workspace_filesystem()?;
         let inbound_attachments: Arc<dyn ironclaw_attachments::InboundAttachmentLander> =
@@ -1178,6 +1217,7 @@ impl RebornRuntime {
             outbound_state: Arc::clone(&self.outbound_state.state),
             delivered_gate_routes: Arc::clone(&self.delivered_gate_routes),
             outbound_preferences: Arc::clone(&self.outbound_preferences),
+            notification_inbox: Arc::clone(&self.notification_inbox),
             triggered_delivery_store: Arc::clone(&self.triggered_run_delivery),
             outbound_delivery_targets: Arc::clone(self.outbound_delivery_target_registry.as_ref()?)
                 as Arc<dyn ironclaw_outbound::OutboundDeliveryTargetProvider>,
@@ -1210,6 +1250,12 @@ impl RebornRuntime {
                     auth_flow_cancel: None,
                     run_delivery_settings,
                     admin_users,
+                    reply_projection,
+                    session_reply_channel: self
+                        .session_channel_extension_id
+                        .clone()
+                        .map(ironclaw_host_api::ids::ExtensionId::from_trusted),
+                    start_reply_publication: true,
                 },
             )
             .assembly,
@@ -1290,8 +1336,11 @@ impl RebornRuntime {
         };
         if let Some(user_id) = paired_user.as_ref() {
             let (turn_coordinator, turn_state, tenant_id) = turn_world;
-            let continuation =
-                crate::factory::auth_continuation_dispatcher(turn_coordinator, Some(turn_state));
+            let continuation = crate::factory::auth_continuation_dispatcher(
+                turn_coordinator,
+                Some(turn_state),
+                Some(Arc::clone(&self.notification_inbox)),
+            );
             service
                 .dispatch_pairing_completion_with_for_test(user_id, tenant_id, continuation)
                 .await
@@ -1693,6 +1742,14 @@ impl RebornRuntime {
         self.thread_service.clone()
     }
 
+    pub(crate) fn suggestions_store(&self) -> Arc<dyn ironclaw_assistant::SuggestionsStore> {
+        Arc::clone(&self.suggestions_store)
+    }
+
+    pub(crate) fn product_default_thread_scope(&self) -> &ThreadScope {
+        &self.thread_scope
+    }
+
     /// Test-only accessor for the session thread service shared by the trigger
     /// poller, REPL, and WebUI paths. Integration tests use this to enumerate
     /// threads stored by `record_trigger_prompt` without going through the WebUI
@@ -1720,7 +1777,8 @@ impl RebornRuntime {
     }
 
     pub(crate) fn webui_input_enqueue(&self) -> Arc<dyn ironclaw_loop_host::HostInputEnqueuePort> {
-        Arc::clone(&self.input_enqueue)
+        Arc::clone(&self.subagent_delivery.input_queue)
+            as Arc<dyn ironclaw_loop_host::HostInputEnqueuePort>
     }
 
     /// The generic post-OAuth channel-identity binding config for this
@@ -2319,13 +2377,13 @@ impl RebornRuntime {
         let response = match self
             .turn_coordinator
             .submit_turn(SubmitTurnRequest {
+                subagent_activation_provenance: None,
                 requested_model: accepted.replay_metadata.resolved_model.clone(),
                 scope: scope.clone(),
                 actor: TurnActor::new(self.actor_user_id.clone()),
                 accepted_message_ref: accepted_message_ref.clone(),
-                source_binding_ref: self.source_binding_ref.clone(),
-                reply_target_binding_ref: self.reply_target_binding_ref.clone(),
                 requested_run_profile: None,
+                output_contract: None,
                 idempotency_key,
                 received_at: Utc::now(),
                 requested_run_id: None,
@@ -2478,6 +2536,17 @@ impl RebornRuntime {
             skill_learning_extraction_tasks.shutdown().await;
         }
         self.turn_scheduler.shutdown().await;
+        // Stop the boot-recovery sweep before its leases are released below.
+        if let Some(recovery) = self.reply_publication_recovery {
+            recovery.abort();
+            let _ = recovery.await; // silent-ok: an aborted join is Cancelled.
+        }
+        // Hand open reply publications back: their leases are released so
+        // a publisher on the next process (or another node) resumes them
+        // immediately instead of waiting for the lease to lapse.
+        if let Some(coordinator) = &self.delivery_coordinator {
+            coordinator.shutdown_reply_publication().await;
+        }
         if let Some(projection) = self.budget_event_projection {
             projection.shutdown().await;
         }
@@ -2487,6 +2556,10 @@ impl RebornRuntime {
                 .await
                 .map_err(RebornRuntimeError::UserSandboxShutdown)?;
         }
+        self.runtime_event_sink
+            .flush()
+            .await
+            .map_err(RebornRuntimeError::RuntimeEventFlush)?;
         Ok(())
     }
 
@@ -2813,7 +2886,7 @@ impl RebornRuntime {
             TurnStatus::CancelRequested | TurnStatus::Cancelled
         );
         if cancellation_accepted {
-            self.append_webui_loop_cancelled(scope, run_id).await?;
+            self.append_webui_loop_cancelled(scope, run_id);
         }
         self.turn_scheduler.notify(TurnRunWake {
             scope: scope.clone(),
@@ -2908,8 +2981,7 @@ impl RebornRuntime {
                 response.status,
                 TurnStatus::CancelRequested | TurnStatus::Cancelled
             ) {
-                self.append_webui_loop_cancelled(&child.scope, child_run_id)
-                    .await?;
+                self.append_webui_loop_cancelled(&child.scope, child_run_id);
             }
             self.turn_scheduler.notify(TurnRunWake {
                 scope: child_scope,
@@ -2921,18 +2993,17 @@ impl RebornRuntime {
         Ok(())
     }
 
-    async fn append_webui_loop_cancelled(
-        &self,
-        scope: &TurnScope,
-        run_id: TurnRunId,
-    ) -> Result<(), RebornRuntimeError> {
-        let capability_id = CapabilityId::new(LOOP_RUN_CAPABILITY_ID).map_err(|reason| {
-            RebornRuntimeError::InvalidArgument {
-                reason: format!("loop-run capability id: {reason}"),
+    fn append_webui_loop_cancelled(&self, scope: &TurnScope, run_id: TurnRunId) {
+        let capability_id = match CapabilityId::new(LOOP_RUN_CAPABILITY_ID) {
+            Ok(capability_id) => capability_id,
+            Err(error) => {
+                tracing::debug!(error = %error, "loop cancellation runtime event was not built");
+                return;
             }
-        })?;
-        self.webui_event_log
-            .append(RuntimeEvent::loop_cancelled(
+        };
+        if let Err(error) = self
+            .runtime_event_sink
+            .try_emit(RuntimeEvent::loop_cancelled(
                 ResourceScope {
                     tenant_id: scope.tenant_id.clone(),
                     user_id: self.actor_user_id.clone(),
@@ -2944,9 +3015,9 @@ impl RebornRuntime {
                 },
                 capability_id,
             ))
-            .await
-            .map(|_| ())
-            .map_err(|error| RebornRuntimeError::TurnCoordinator(error.to_string()))
+        {
+            tracing::debug!(error = %error, "loop cancellation runtime event was not emitted");
+        }
     }
 
     async fn read_latest_assistant_text(
@@ -3079,6 +3150,9 @@ pub(crate) async fn build_runtime_with_resource_governor(
     // below — live-traffic admission, the cutover gate, substrate selection —
     // reads a field on this value instead of re-matching the profile.
     let deployment = services_input.deployment().clone();
+    // Read before `build_runtime_substrate` consumes the input (§ the runtime
+    // policy capture below, same reason).
+    let memory_curation_interval_turns = services_input.memory_curation_interval_turns();
     if let Some(reason) = deployment.traffic().live_traffic_refusal(profile) {
         return Err(RebornRuntimeError::InvalidArgument { reason });
     }
@@ -3127,6 +3201,12 @@ pub(crate) async fn build_runtime_with_resource_governor(
     if let Some(limit) = runner.max_concurrent_conversation_runs {
         max_running_by_class.insert(
             ProcessConcurrencyClass::from_trusted("conversation"),
+            limit.get(),
+        );
+    }
+    if let Some(limit) = runner.max_concurrent_unbound_runs {
+        max_running_by_class.insert(
+            ProcessConcurrencyClass::from_trusted("unbound"),
             limit.get(),
         );
     }
@@ -3189,12 +3269,14 @@ pub(crate) async fn build_runtime_with_resource_governor(
         loop_checkpoint_store,
         thread_service,
         event_log,
+        runtime_event_sink,
         audit_log,
         resource_governor,
         budget_gate_store,
         broadcast_budget_event_sink,
         subagent_await_edge_writer,
-        subagent_await_edge_settler,
+        subagent_await_edge_resolver,
+        subagent_await_edge_store,
         subagent_await_edge_evidence,
         trigger_repository,
         admin_secret_provisioner,
@@ -3204,6 +3286,60 @@ pub(crate) async fn build_runtime_with_resource_governor(
     let process_journal_source = processes.journal();
     let process_lifecycle_lookup_source = processes.lifecycle();
     let process_gate_query_source = processes.gates();
+    // Suggestion generation is an ordinary durable AgentTurn.  Register its
+    // materializer before the planned runtime starts so replay covers both
+    // prior terminal commits and runs submitted immediately after startup.
+    let suggestions_store: Arc<dyn ironclaw_assistant::SuggestionsStore> = Arc::new(
+        ironclaw_assistant::FilesystemSuggestionsStore::new(Arc::clone(&scoped_filesystem)),
+    );
+    processes
+        .subscribe_process_observer(Arc::new(SuggestionsProcessCommitObserver::new(
+            Arc::clone(&suggestions_store),
+            Arc::clone(&thread_service),
+        )))
+        .map_err(|error| RebornRuntimeError::MalformedConfig {
+            reason: format!("suggestion generation observer wiring failed: {error}"),
+        })?;
+    processes
+        .subscribe_process_observer(Arc::new(
+            RunOutcomeProcessCommitObserver::new(
+                Arc::clone(&services.notification_inbox),
+                Arc::clone(&thread_service),
+            )
+            .with_process_journal_source(Arc::clone(&process_journal_source)),
+        ))
+        .map_err(|error| RebornRuntimeError::MalformedConfig {
+            reason: format!("run outcome notification observer wiring failed: {error}"),
+        })?;
+    processes
+        .subscribe_process_observer(Arc::new(
+            AuthNotificationBackfillProcessCommitObserver::new(
+                Arc::clone(&services.notification_inbox),
+                Arc::clone(&process_journal_source),
+            ),
+        ))
+        .map_err(|error| RebornRuntimeError::MalformedConfig {
+            reason: format!("auth notification backfill observer wiring failed: {error}"),
+        })?;
+    processes
+        .subscribe_process_observer(Arc::new(
+            ApprovalNotificationBackfillProcessCommitObserver::new(
+                Arc::clone(&services.notification_inbox),
+                Arc::clone(&thread_service),
+            ),
+        ))
+        .map_err(|error| RebornRuntimeError::MalformedConfig {
+            reason: format!("approval notification backfill observer wiring failed: {error}"),
+        })?;
+    processes
+        .subscribe_process_observer(Arc::new(ResourceBlockBackfillProcessCommitObserver::new(
+            Arc::clone(&services.notification_inbox),
+            Arc::clone(&thread_service),
+            Arc::clone(&process_journal_source),
+        )))
+        .map_err(|error| RebornRuntimeError::MalformedConfig {
+            reason: format!("resource-block notification backfill wiring failed: {error}"),
+        })?;
     let filesystem_skill_context_runtime = filesystem_skill_context_runtime(&services);
     let (skill_context_source, skill_activation_source, skill_execution_adapter) = match (
         configured_skill_context_source,
@@ -3403,8 +3539,11 @@ pub(crate) async fn build_runtime_with_resource_governor(
             reason: error.to_string(),
         })?;
     let durable_milestone_sink: Arc<dyn LoopHostMilestoneSink> = Arc::new(
-        DurableLoopHostMilestoneSink::new(Arc::clone(&event_log), milestone_scope),
+        DurableLoopHostMilestoneSink::new(Arc::clone(&runtime_event_sink), milestone_scope),
     );
+    // One safe reply projection per runtime: the milestone sink composes
+    // every run's document into it, reply publication reads from it.
+    let reply_projection = Arc::new(ironclaw_assistant::projection::reply::ReplyProjection::new());
     if trusted_laptop_access {
         append_trusted_laptop_access_audit(&audit_log, &thread_scope, &actor_user_id).await?;
     }
@@ -3421,6 +3560,13 @@ pub(crate) async fn build_runtime_with_resource_governor(
     }
     let live_projection_publisher =
         projection_services.live_projection_publisher(actor_user_id.clone());
+    // The authenticated-session channel's reply sink publishes reconciled
+    // reply revisions through the same live source the SSE/WebSocket
+    // transports tail. Bound here because the binary assembled the binding
+    // before this projection graph existed.
+    if let Some(sink) = services.projection_reply_sink.as_ref() {
+        _ = sink.bind_publisher(Arc::clone(&live_projection_publisher)); // first bind wins
+    }
     if let Some(skill_activation_source) = &skill_activation_source {
         skill_activation_source
             .set_activation_observer(
@@ -3448,12 +3594,16 @@ pub(crate) async fn build_runtime_with_resource_governor(
             }
             _ => None,
         };
-    // Clone the live projection publisher for the skill-learning sink before
-    // the milestone-sink builder consumes the original by value.
-    let skill_learning_publisher = Arc::clone(&live_projection_publisher);
-    let milestone_sink = projection_services.with_live_progress_milestone_sink_for_publisher(
-        durable_milestone_sink,
-        live_projection_publisher,
+    let skill_learning_publisher = live_projection_publisher;
+    // Live progress reaches the browser through reply publication: the
+    // milestone sink composes the safe reply document, and the
+    // authenticated-session channel's projection reply sink renders each
+    // revision as live projection items — the same path every channel uses.
+    let milestone_sink: Arc<dyn LoopHostMilestoneSink> = Arc::new(
+        ironclaw_assistant::projection::reply::ReplyProjectionMilestoneSink::new(
+            durable_milestone_sink,
+            Arc::clone(&reply_projection),
+        ),
     );
     let diagnostic_store_impl =
         Arc::new(ironclaw_assistant::inspector_store::InMemoryDiagnosticStore::default());
@@ -3489,8 +3639,9 @@ pub(crate) async fn build_runtime_with_resource_governor(
             outbound_preferences_facade.clone(),
             trajectory_observer,
             Some(tool_diagnostic_sink),
-        )
-        .ok_or(RebornRuntimeError::HostRuntimeUnavailable)?;
+            trigger_poller.enabled,
+        )?;
+        _ = reply_projection.bind_display_previews(Arc::clone(&capability_host.display_previews));
         (
             capability_host.capability_factory,
             capability_host.capability_input_resolver,
@@ -3718,6 +3869,78 @@ pub(crate) async fn build_runtime_with_resource_governor(
     let memory_lifecycle = local_runtime
         .map(|local_runtime| local_runtime.memory_lifecycle.clone())
         .unwrap_or_default();
+    // Scheduled memory upkeep (#7276 / #7664): the bound provider's
+    // DECLARATION arms it — validated shape, resolved prompt, recommended
+    // cadence — and `[memory].curation_interval_turns` ENABLES it (owner
+    // decision, 2026-08-22: background model spend stays opt-in; a manifest
+    // must not switch on token cost for a deployment that never asked).
+    // Config set while the bound provider declares nothing is a startup
+    // error, not a degraded mode — that deployment would believe memory is
+    // being tidied while nothing runs
+    // (`scheduled_after_turn_interval_override` carries the reasoning).
+    let memory_scheduled_op_interval_override =
+        crate::memory_provider_factory::scheduled_after_turn_interval_override(
+            memory_curation_interval_turns,
+            &memory_lifecycle,
+            local_runtime
+                .map(|local_runtime| local_runtime.memory_service_resolver.resolved_binding())
+                .as_ref(),
+        )
+        .map_err(|reason| RebornRuntimeError::MalformedConfig { reason })?;
+    // Which hook, at which phase, under which trust class is decided by the
+    // crate that owns the dispatcher, so this is one call into it.
+    let memory_scheduled_op_hook_wiring = match memory_lifecycle
+        .scheduled_op(ironclaw_extension_contracts::memory::MemoryScheduledTrigger::AfterTurn)
+        .filter(|_| resolved_memory_provider.is_some())
+        // Opt-in: an armed declaration with no configured interval stays
+        // dormant. The declared `interval_turns` is the provider's
+        // RECOMMENDED cadence for the config key, not an activation.
+        .filter(|_| memory_scheduled_op_interval_override.is_some())
+    {
+        None => None,
+        Some(declared) => {
+            // The prompt was resolved fail-closed at bundle construction, so a
+            // declared op always has one here. Treat its absence as the
+            // configuration error it would be rather than scheduling a pass
+            // with an empty instruction.
+            let prompt = local_runtime
+                .and_then(|local_runtime| {
+                    local_runtime
+                        .memory_scheduled_pass_prompts
+                        .iter()
+                        .find(|(trigger, _)| *trigger == declared.trigger)
+                        .map(|(_, prompt)| prompt.clone())
+                })
+                .ok_or_else(|| RebornRuntimeError::MalformedConfig {
+                    reason: "the bound memory provider declares an after_turn scheduled op whose \
+                             prompt asset did not resolve"
+                        .to_string(),
+                })?;
+            let declared = declared.clone();
+            Some(Box::new(
+                move |deps: ironclaw_turn_runner::runtime::AfterTurnHookDeps| {
+                    let submitter = Arc::new(ironclaw_assistant::UnboundTurnService::new(
+                        deps.thread_service,
+                        deps.coordinator,
+                        deps.thread_scope.agent_id,
+                        deps.thread_scope.project_id,
+                    ));
+                    // Fail closed: the bound provider declared this work. If the
+                    // hook cannot install, swallowing it would leave a
+                    // deployment that believes memory is being tidied while
+                    // nothing ever runs — a difference nothing surfaces later.
+                    // The build carries this out as a startup error instead.
+                    ironclaw_assistant::memory_scheduled_ops::after_turn_scheduled_op_dispatcher_factory(
+                        submitter,
+                        &declared,
+                        &prompt,
+                        memory_scheduled_op_interval_override,
+                    )
+                },
+            )
+                as ironclaw_turn_runner::runtime::AfterTurnHookWiring)
+        }
+    };
     let crate::memory_provider_factory::MemoryLifecycleConsumers {
         memory_context_service: wired_memory_context_service,
         after_turn_memory_writer: wired_after_turn_memory_writer,
@@ -3749,7 +3972,7 @@ pub(crate) async fn build_runtime_with_resource_governor(
     // `RuntimeStoreParts`'s doc comment): the resolver was assembled inside
     // `runtime_store_parts` before `capability_result_writer` existed. Bind it
     // now, exactly once, before the resolver's settler ever runs.
-    subagent_await_edge_settler
+    subagent_await_edge_resolver
         .bind_result_writer(Arc::clone(&capability_result_writer))
         .map_err(|error| RebornRuntimeError::MalformedConfig {
             reason: format!("await-edge resolver result writer bind failed: {error}"),
@@ -3776,6 +3999,11 @@ pub(crate) async fn build_runtime_with_resource_governor(
             Arc::clone(&thread_service),
         ))
     };
+    host_input_queue
+        .bind_ack_effect_handler(Arc::clone(&subagent_await_edge_resolver) as Arc<_>)
+        .map_err(|error| RebornRuntimeError::MalformedConfig {
+            reason: format!("await-edge resolver ack effect handler bind failed: {error}"),
+        })?;
     let host_input_queue_reader: Arc<dyn ironclaw_loop_host::HostInputQueue> =
         host_input_queue.clone();
     let host_input_queue_for_cancel_reconcile: Arc<
@@ -3784,7 +4012,15 @@ pub(crate) async fn build_runtime_with_resource_governor(
     let host_input_queue_for_terminal_reconcile: Arc<
         dyn ironclaw_loop_host::HostInputQueueReconcile,
     > = host_input_queue.clone();
-    let host_input_enqueue: Arc<dyn ironclaw_loop_host::HostInputEnqueuePort> = host_input_queue;
+    let host_input_enqueue: Arc<dyn ironclaw_loop_host::HostInputEnqueuePort> =
+        host_input_queue.clone();
+    // Deferred bind: background delivery enqueues a settled child's result as
+    // steering input for the parent's live run through this queue.
+    subagent_await_edge_resolver
+        .bind_input_enqueue(Arc::clone(&host_input_enqueue))
+        .map_err(|error| RebornRuntimeError::MalformedConfig {
+            reason: format!("await-edge resolver input enqueue port bind failed: {error}"),
+        })?;
 
     #[cfg(feature = "test-support")]
     let runtime_skill_context_source = skill_context_source.clone();
@@ -3845,7 +4081,8 @@ pub(crate) async fn build_runtime_with_resource_governor(
         capability_surface_resolver,
         capability_result_writer,
         subagent_await_edge_writer,
-        subagent_await_edge_settler,
+        subagent_await_edge_settler: Arc::clone(&subagent_await_edge_resolver)
+            as Arc<dyn AwaitEdgeSettler>,
         subagent_await_edge_evidence,
         subagent_definition_resolver: Arc::new(StaticSubagentDefinitionResolver),
         subagent_spawn_input_codec: Arc::new(JsonSpawnSubagentInputCodec::new(
@@ -3859,6 +4096,7 @@ pub(crate) async fn build_runtime_with_resource_governor(
             lease_recovery_interval: default_runtime_config.lease_recovery_interval,
             worker_count: runner.worker_count,
             disabled_capability_ids: default_runtime_config.disabled_capability_ids,
+            unattended_denied_capability_ids: unattended_denied_capability_ids()?,
             text_only_driver: Default::default(),
             host: Default::default(),
             tool_disclosure: resolved_tool_disclosure,
@@ -3970,6 +4208,7 @@ pub(crate) async fn build_runtime_with_resource_governor(
         hook_security_audit_sink: Some(Arc::new(ironclaw_event_log::TracingSecurityAuditSink)),
         turn_event_sink: Some(turn_event_sink),
         hook_dispatcher_builder_factory,
+        after_turn_hook_wiring: memory_scheduled_op_hook_wiring,
         communication_context_provider,
         // For the production composition path, use the pre-minted wiring from
         // `build_production_shaped` so the `HostRuntimeServices` notifier (used by
@@ -4053,6 +4292,7 @@ pub(crate) async fn build_runtime_with_resource_governor(
             services.product_auth.as_ref(),
             Arc::clone(&local_runtime.process_gate_query_source),
             Arc::clone(&planned_turn_coordinator),
+            Arc::clone(&services.notification_inbox),
         )
     } else {
         Arc::new(auth_interaction::UnavailableAuthInteractionService)
@@ -4081,15 +4321,6 @@ pub(crate) async fn build_runtime_with_resource_governor(
     } else {
         projection_services
     };
-    if let Some(coordinator) = services.delivery_coordinator.as_ref() {
-        let bound = coordinator.bind_projection_stream(projection_services.product_event_stream());
-        if !bound {
-            tracing::debug!(
-                "delivery coordinator projection stream was already bound; keeping the first source"
-            );
-        }
-    }
-
     // Durable idempotency ledger for the authenticated-session inbound lane
     // (browser + API transports riding `submit_turn`): the session half of the
     // same durable-admission discipline the per-extension channel ledgers
@@ -4164,12 +4395,52 @@ pub(crate) async fn build_runtime_with_resource_governor(
             auth_challenges,
             outbound_delivery_targets: outbound_delivery_target_registry.as_ref(),
             local_runtime,
+            reply_projection: Arc::clone(&reply_projection),
         },
     )
     .await;
     let channel_workflow_factory = started_channel_host
         .as_ref()
         .map(|started| Arc::clone(&started.workflow_factory));
+    // A run's terminal commit resumes its publications: on this node a fast
+    // path to the durable terminal facts, on any other node the way an
+    // orphaned publication gets a worker again. The coordinator acknowledges
+    // the commit only after recovery ran, and the boot sweep below covers a
+    // crash that happened after an acknowledgement.
+    let mut reply_publication_recovery: Option<tokio::task::JoinHandle<()>> = None;
+    if let Some(coordinator) = services.delivery_coordinator.clone() {
+        processes
+            .subscribe_process_observer(Arc::clone(&coordinator)
+                as Arc<dyn ironclaw_processes::ProcessJournalCommitObserver>)
+            .map_err(|error| RebornRuntimeError::MalformedConfig {
+                reason: format!("reply publication observer wiring failed: {error}"),
+            })?;
+        let recovery_thread_id = ThreadId::new("reply-publication-recovery").map_err(|reason| {
+            RebornRuntimeError::InvalidArgument {
+                reason: format!("reply publication recovery thread id: {reason}"),
+            }
+        })?;
+        // `/outbound` is a per-user mount: the sweep must carry the deployment
+        // actor as owner; runs owned by other users resume via the journal.
+        let recovery_scope = TurnScope::new_with_owner(
+            thread_scope.tenant_id.clone(),
+            Some(thread_scope.agent_id.clone()),
+            thread_scope.project_id.clone(),
+            recovery_thread_id,
+            thread_scope.owner_user_id.clone(),
+        );
+        reply_publication_recovery = Some(tokio::spawn(async move {
+            match coordinator.resume_reply_publications(&recovery_scope).await {
+                Ok(resumed) if resumed > 0 => {
+                    tracing::debug!(resumed, "resumed open reply publications at boot")
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::debug!(%error, "reply publication boot resume failed; open publications wait for the next terminal signal")
+                }
+            }
+        }));
+    }
     let channel_host_assembly = started_channel_host.map(|started| started.assembly);
 
     // Forward-migrate pre-removal routines that still carry a stored delivery
@@ -4190,23 +4461,15 @@ pub(crate) async fn build_runtime_with_resource_governor(
         })?;
     }
 
-    // `trigger_poller_handle`, `post_submit_hook_slot`, and the test-support
-    // `trigger_conversation_pairing_value` are produced atomically inside
-    // a single `if trigger_poller.enabled` expression. Avoid a
-    // `let mut … = None` sentinel pattern flagged by code review
-    // (review f-ptr-3): the `let X;` deferred-init form is single-assign
-    // per branch and Rust's borrow checker prevents reads before init.
-    let trigger_poller_handle: Option<TriggerPollerRuntimeHandle>;
-    let runtime_post_submit_hook_slot: Option<
-        Arc<
-            std::sync::OnceLock<Arc<dyn crate::automation::trigger_poller::PostSubmitDeliveryHook>>,
-        >,
-    >;
+    // `trigger_poller_handle` and the test-support
+    // `trigger_conversation_pairing_value` are produced from the same
+    // `trigger_poller.enabled` branch. Avoid a `let mut … = None` sentinel
+    // pattern flagged by code review (review f-ptr-3).
     #[cfg(any(test, feature = "test-support"))]
     let trigger_conversation_pairing_value: Option<
         Arc<dyn ironclaw_conversations::ConversationActorPairingService>,
     >;
-    if trigger_poller.enabled {
+    let trigger_poller_handle: Option<TriggerPollerRuntimeHandle> = if trigger_poller.enabled {
         // Fire-time authorizer: an explicit override wins (tests/advanced),
         // otherwise build one from the deployment's `TriggerFireAccessPolicy`
         // (arch-simplification §4.4 — the former `local_trigger_access` store is
@@ -4294,64 +4557,73 @@ pub(crate) async fn build_runtime_with_resource_governor(
                 Some(Arc::clone(&trigger_poller_services.pairing_service));
         }
         let hook_slot = Arc::clone(&trigger_poller_services.post_submit_hook_slot);
-        runtime_post_submit_hook_slot = Some(Arc::clone(&hook_slot));
-        trigger_poller_handle = spawn_trigger_poller(
+        // Install the settlement hook before the poller task can observe a due
+        // fire. `tokio::spawn` may schedule on another runtime worker
+        // immediately, so late binding after `spawn_trigger_poller` creates a
+        // startup race. The observer still waits defensively for test/custom
+        // assembly seams, but production never needs an in-memory handoff.
+        // ONE background-run notifier for every channel extension, built by
+        // the SAME product-side workflow factory the channel host graphs are
+        // built by (§12.11 D-A). It decodes each stored notification target
+        // through the assembly's LIVE codec view, so a channel activated after
+        // boot still decodes its own targets. Channel egress stays optional.
+        let notifier = match (
+            channel_host_assembly.as_ref(),
+            channel_workflow_factory.as_ref(),
+        ) {
+            (Some(assembly), Some(workflow_factory)) => workflow_factory.background_run_notifier(
+                Arc::new(
+                ironclaw_extension_host::channel_triggered_delivery::AssemblyPreferenceTargetCodecs::new(
+                    Arc::clone(assembly),
+                ),
+                ),
+            ),
+            _ => None,
+        };
+        // Inbox publication must not depend on channel-host assembly. The
+        // durable store is a core runtime service, so install this publisher
+        // even in web-only/custom deployments with no channel egress.
+        let pre_submit_failure_notifier = Some(Arc::new(
+            ironclaw_assistant::PreSubmitFailureInboxNotifier::new(Arc::clone(
+                &services.notification_inbox,
+            )),
+        )
+            as Arc<dyn ironclaw_outbound::TriggeredRunDelivery>);
+        let generic_trigger_hook: Arc<
+            dyn crate::automation::trigger_poller::PostSubmitDeliveryHook,
+        > = Arc::new(
+            ironclaw_extension_host::channel_triggered_delivery::GenericTriggeredRunDeliveryHook::new(
+                notifier,
+                pre_submit_failure_notifier,
+                Arc::clone(&services.triggered_run_delivery),
+            ),
+        );
+        if hook_slot.set(generic_trigger_hook).is_err() {
+            tracing::debug!(
+                "generic triggered-run delivery hook slot was already occupied; keeping the first hook"
+            );
+        }
+        spawn_trigger_poller(
             trigger_poller,
             TriggerPollerCompositionDeps {
                 repository: trigger_repository,
                 materializer: trigger_poller_services.materializer,
                 trusted_submitter: trigger_poller_services.trusted_submitter,
                 active_run_lookup,
+                manual_fire_runner: Arc::clone(&services.trigger_manual_fire_runner),
                 post_submit_hook_slot: hook_slot,
             },
         )
         .map_err(|error| RebornRuntimeError::InvalidArgument {
             reason: format!("trigger poller could not be started: {error}"),
-        })?;
+        })?
     } else {
-        trigger_poller_handle = None;
-        runtime_post_submit_hook_slot = None;
         #[cfg(any(test, feature = "test-support"))]
         {
             trigger_conversation_pairing_value = None;
         }
-    }
-
-    // Generic triggered-run delivery (extension-runtime P6): one hook routes
-    // each settled trigger fire to the owning channel extension's driver via
-    // the assembly's vendor codecs.
-    if let (Some(slot), Some(assembly), Some(workflow_factory), Some(local_runtime)) = (
-        runtime_post_submit_hook_slot.as_ref(),
-        channel_host_assembly.as_ref(),
-        channel_workflow_factory.as_ref(),
-        local_runtime,
-    ) {
-        let triggered_run_delivery = &local_runtime.triggered_run_delivery;
-        // ONE background-run notifier for every channel extension, built by
-        // the SAME product-side workflow factory the channel host graphs are
-        // built by (§12.11 D-A). It decodes each stored notification target
-        // through the assembly's LIVE codec view, so a channel activated
-        // after boot still decodes its own targets.
-        let notifier = workflow_factory.background_run_notifier(Arc::new(
-            ironclaw_extension_host::channel_triggered_delivery::AssemblyPreferenceTargetCodecs::new(
-                Arc::clone(assembly),
-            ),
-        ));
-
-        let generic_trigger_hook: Arc<
-            dyn crate::automation::trigger_poller::PostSubmitDeliveryHook,
-        > = Arc::new(
-            ironclaw_extension_host::channel_triggered_delivery::GenericTriggeredRunDeliveryHook::new(
-                notifier,
-                Arc::clone(triggered_run_delivery),
-            ),
-        );
-        if slot.set(generic_trigger_hook).is_err() {
-            tracing::debug!(
-                "generic triggered-run delivery hook slot was already occupied; keeping the first hook"
-            );
-        }
-    }
+        None
+    };
 
     let scheduler_notifier = composition.scheduler_handle.wake_notifier();
 
@@ -4489,15 +4761,15 @@ pub(crate) async fn build_runtime_with_resource_governor(
         extension_lifecycle_surface_context: services.extension_lifecycle_surface_context.clone(),
         secret_store: Arc::clone(&services.secret_store),
         scoped_filesystem,
+        suggestions_store,
         llm_config_service,
         admin_secret_provisioner,
         project_service,
         diagnostic_store,
         trigger_repository: trigger_repository.clone(),
+        trigger_manual_fire_runner: services.trigger_manual_fire_runner.clone(),
         #[cfg(any(test, feature = "test-support"))]
         trigger_process_lifecycle_source: Arc::clone(&services.trigger_process_lifecycle_source),
-        #[cfg(any(test, feature = "test-support"))]
-        trigger_source_turn_state: Arc::clone(&services.trigger_source_turn_state),
         broadcast_budget_event_sink,
         external_tool_catalog: services.external_tool_catalog.clone(),
         persistent_approval_policies: Arc::clone(&services.persistent_approval_policies),
@@ -4516,9 +4788,11 @@ pub(crate) async fn build_runtime_with_resource_governor(
         session_inbound_ledger,
         session_channel_directory,
         session_channel_extension_id,
+        reply_publication_recovery,
         workspace_mount_policy: services.workspace_mounts.clone(),
         system_extensions_lifecycle_mounts: services.system_extensions_lifecycle_mounts.clone(),
         outbound_preferences: services.outbound_preferences.clone(),
+        notification_inbox: services.notification_inbox.clone(),
         #[cfg(any(test, feature = "test-support"))]
         outbound_state: OutboundTestStores {
             state: services.outbound_state.clone(),
@@ -4528,7 +4802,6 @@ pub(crate) async fn build_runtime_with_resource_governor(
         triggered_run_delivery: services.triggered_run_delivery.clone(),
         #[cfg(any(test, feature = "test-support"))]
         delivered_gate_routes: services.delivered_gate_routes.clone(),
-        #[cfg(any(test, feature = "test-support"))]
         delivery_coordinator: services.delivery_coordinator.clone(),
         channel_facade_slot: services.channel_disconnect_slot.clone(),
         channel_config_service: services.channel_config_service.clone(),
@@ -4551,7 +4824,11 @@ pub(crate) async fn build_runtime_with_resource_governor(
         _process_gate_query_source: process_gate_query_source,
         turn_tree_store: turn_projection,
         thread_service,
-        input_enqueue: host_input_enqueue,
+        subagent_delivery: SubagentDeliveryRuntime {
+            input_queue: host_input_queue,
+            _resolver: subagent_await_edge_resolver,
+            _store: subagent_await_edge_store,
+        },
         thread_scope,
         turn_scheduler: RuntimeTurnScheduler::new(composition.scheduler_handle, scheduler_notifier),
         trigger_poller_handle,
@@ -4573,7 +4850,7 @@ pub(crate) async fn build_runtime_with_resource_governor(
         auth_interaction_service,
         #[cfg(any(test, feature = "test-support"))]
         interaction_service_test_parts,
-        webui_event_log: event_log,
+        runtime_event_sink,
         default_run_profile_id,
         send_locks: Mutex::new(HashMap::new()),
         #[cfg(feature = "test-support")]
@@ -4607,17 +4884,21 @@ pub(crate) async fn build_runtime_with_resource_governor(
 }
 
 /// Thin wrapper over
+type NotificationInbox = Arc<dyn ironclaw_notifications::NotificationInboxStorePort>;
+
 /// `build_webui_auth_interaction_service_with_turn_run_source` using
 /// `agent_turn_runtime` as the turn-run state source.
 fn build_webui_auth_interaction_service(
     product_auth: &RebornProductAuthServices,
     process_gate_query_source: Arc<dyn ProcessGateQuerySource<Error = TurnError>>,
     turn_coordinator: Arc<dyn TurnCoordinator>,
+    notification_inbox: NotificationInbox,
 ) -> Arc<dyn AuthInteractionService> {
     build_webui_auth_interaction_service_with_turn_run_source(
         product_auth,
         process_gate_query_source,
         turn_coordinator,
+        notification_inbox,
     )
 }
 
@@ -4630,6 +4911,7 @@ fn build_webui_auth_interaction_service_with_turn_run_source(
     product_auth: &RebornProductAuthServices,
     turn_run_source: Arc<dyn ProcessGateQuerySource<Error = TurnError>>,
     turn_coordinator: Arc<dyn TurnCoordinator>,
+    notification_inbox: NotificationInbox,
 ) -> Arc<dyn AuthInteractionService> {
     // `AuthFlowRecordSource` is optional on the product-auth bundle because
     // production may supply a durable read projection that is not the flow
@@ -4639,14 +4921,17 @@ fn build_webui_auth_interaction_service_with_turn_run_source(
     let Some(flow_records) = product_auth.flow_record_source() else {
         return Arc::new(auth_interaction::UnavailableAuthInteractionService);
     };
-    Arc::new(DefaultAuthInteractionService::new(
-        Arc::new(auth_interaction::ProcessGateAuthInteractionReadModel::new(
-            turn_run_source,
-            flow_records,
-        )),
-        product_auth.flow_manager(),
-        turn_coordinator,
-    ))
+    Arc::new(
+        DefaultAuthInteractionService::new(
+            Arc::new(auth_interaction::ProcessGateAuthInteractionReadModel::new(
+                turn_run_source,
+                flow_records,
+            )),
+            product_auth.flow_manager(),
+            turn_coordinator,
+        )
+        .with_notification_inbox(notification_inbox),
+    )
 }
 
 const LOOP_RUN_CAPABILITY_ID: &str = "loop.run";
@@ -5065,6 +5350,32 @@ fn validate_runtime_identity(
         source_binding_ref,
         reply_target_binding_ref,
     })
+}
+
+/// The mutating synthetic capabilities denied to an unattended run.
+///
+/// Why the list has to exist, and why it lives here rather than in the loop
+/// layer that enforces it: see
+/// `DefaultPlannedRuntimeConfig::unattended_denied_capability_ids`.
+///
+/// Derived by measurement, not inspection — with global auto-approve off these
+/// are the capabilities that survive because they bypass the surface policy.
+/// `tests/integration/suggestions.rs` pins the resulting set.
+fn unattended_denied_capability_ids() -> Result<Vec<CapabilityId>, RebornRuntimeError> {
+    [
+        ironclaw_assistant::PROJECT_CREATE_CAPABILITY_ID,
+        ironclaw_assistant::OUTBOUND_NOTIFICATION_CHANNELS_SET_CAPABILITY_ID,
+        ironclaw_loop_host::SKILL_ACTIVATE_CAPABILITY_ID,
+        ironclaw_memory::PROFILE_SET_CAPABILITY_ID,
+        ironclaw_host_runtime::TRACE_COMMONS_ONBOARD_CAPABILITY_ID,
+    ]
+    .into_iter()
+    .map(|id| {
+        CapabilityId::new(id).map_err(|reason| RebornRuntimeError::InvalidArgument {
+            reason: format!("unattended-denied capability id: {reason}"),
+        })
+    })
+    .collect()
 }
 
 struct AllowAllCapabilitySurfaceResolver;

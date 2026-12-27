@@ -10,7 +10,7 @@
 FROM ubuntu:22.04
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG RUNNER_VERSION=2.321.0
+ARG RUNNER_VERSION=2.339.0
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \

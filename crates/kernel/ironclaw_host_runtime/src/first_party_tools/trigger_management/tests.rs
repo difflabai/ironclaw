@@ -1,6 +1,9 @@
 use chrono::{Datelike, TimeZone};
+use ironclaw_host_api::ids::{AgentId, ProjectId, TenantId};
+use ironclaw_turns::TurnRunId;
 
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Accept-all preflight for tests that pin persistence/round-trip behavior of
 /// restrictive policies, which `NoopTriggerCreateHook` now fails closed on.
@@ -29,7 +32,8 @@ fn execution_contract(goal: impl Into<String>) -> Value {
         "goal": goal,
         "success_criteria": ["Complete the requested task"],
         "output_instructions": "Return a concise result",
-        "no_result_text": "No result"
+        "no_result_text": "No result",
+        "policy": { "result_delivery": "deliver" }
     })
 }
 
@@ -44,6 +48,29 @@ fn execution_contract(goal: impl Into<String>) -> Value {
 /// input, which no longer exists on this capability.
 #[test]
 fn trigger_create_description_teaches_contract_owned_delivery_with_no_stored_target() {
+    assert!(
+        TRIGGER_CREATE_DESCRIPTION.contains("Keep the contract concise and outcome-focused")
+            && TRIGGER_CREATE_DESCRIPTION.contains("Do not inspect or enumerate future-work data")
+            && TRIGGER_CREATE_DESCRIPTION
+                .contains("do not prescribe a speculative tool-call sequence"),
+        "trigger_create must avoid creation-time simulation of the future run: {TRIGGER_CREATE_DESCRIPTION}"
+    );
+    assert!(
+        TRIGGER_CREATE_DESCRIPTION
+            .contains("A successful response means the routine is durably persisted")
+            && TRIGGER_CREATE_DESCRIPTION.contains("do not call trigger_create again")
+            && TRIGGER_CREATE_DESCRIPTION.contains("unless the user explicitly asks"),
+        "trigger_create success must be a terminal authoring outcome: {TRIGGER_CREATE_DESCRIPTION}"
+    );
+    assert!(
+        TRIGGER_CREATE_DESCRIPTION
+            .contains("Derive execution_contract.policy.result_delivery from the user's wording")
+            && TRIGGER_CREATE_DESCRIPTION.contains(
+                "use suppress_when_nothing_to_report when the user says to notify only on a match, change, or actionable result",
+            )
+            && TRIGGER_CREATE_DESCRIPTION.contains("otherwise use deliver"),
+        "trigger_create must derive no-result delivery with a deterministic deliver fallback: {TRIGGER_CREATE_DESCRIPTION}"
+    );
     assert!(
         TRIGGER_CREATE_DESCRIPTION.contains("full task each fire performs"),
         "trigger_create description must say the goal is the whole task: {TRIGGER_CREATE_DESCRIPTION}"
@@ -135,6 +162,23 @@ fn trigger_resume_description_requires_explicit_lifecycle_intent() {
 }
 
 #[test]
+fn trigger_run_manifest_is_registered_and_forbids_automation_origin() {
+    let manifest = manifests()
+        .expect("trigger manifests")
+        .into_iter()
+        .find(|manifest| manifest.id.as_str() == TRIGGER_RUN_CAPABILITY_ID)
+        .expect("trigger run manifest");
+
+    assert_eq!(
+        manifest
+            .origin_gate_matrix
+            .expect("trigger run origin gate matrix")
+            .automation,
+        ironclaw_host_api::capability::OriginGatePolicy::Forbidden,
+    );
+}
+
+#[test]
 fn next_run_at_for_schedule_rejects_schedule_with_no_future_slot() {
     let future_year = Utc::now().year() + 1;
     let schedule = TriggerSchedule::cron(format!("0 0 8 * * * {future_year}"))
@@ -199,7 +243,8 @@ fn trigger_create_input_accepts_cron_schedule() {
             "goal": "Check mail",
             "success_criteria": ["Report the mail check result"],
             "output_instructions": "Return a concise summary",
-            "no_result_text": "No mail found"
+            "no_result_text": "No mail found",
+            "policy": { "result_delivery": "deliver" }
         },
         "schedule": { "kind": "cron", "expression": "0 9 * * *", "timezone": "America/Los_Angeles" }
     });
@@ -246,7 +291,8 @@ fn trigger_create_input_accepts_structured_contract_without_legacy_prompt() {
             "no_result_text": "No failed payments",
             "policy": {
                 "allowed_capability_ids": ["stripe.list_payments"],
-                "required_skills": ["payment-operations"]
+                "required_skills": ["payment-operations"],
+                "result_delivery": "suppress_when_nothing_to_report"
             }
         },
         "schedule": { "kind": "cron", "expression": "0 9 * * *", "timezone": "UTC" }
@@ -254,6 +300,10 @@ fn trigger_create_input_accepts_structured_contract_without_legacy_prompt() {
 
     let parsed: TriggerCreateInput = serde_json::from_value(input).expect("structured input");
     assert_eq!(parsed.execution_contract.version, 1);
+    assert_eq!(
+        parsed.execution_contract.policy.result_delivery,
+        ironclaw_host_api::execution_policy::ResultDeliveryPolicy::SuppressWhenNothingToReport
+    );
 }
 
 #[test]
@@ -266,7 +316,8 @@ fn trigger_create_input_rejects_legacy_prompt_and_missing_contract() {
             "goal": "Find failures",
             "success_criteria": ["Include every failure"],
             "output_instructions": "Return Markdown",
-            "no_result_text": "No failures"
+            "no_result_text": "No failures",
+            "policy": { "result_delivery": "deliver" }
         },
         "schedule": { "kind": "cron", "expression": "0 9 * * *", "timezone": "UTC" }
     });
@@ -295,7 +346,10 @@ async fn structured_trigger_create_persists_contract_and_frozen_prompt() {
             "success_criteria": ["Include every failure"],
             "output_instructions": "Return Markdown",
             "no_result_text": "No failed payments",
-            "policy": { "allowed_capability_ids": ["stripe.list_payments"] }
+            "policy": {
+                "allowed_capability_ids": ["stripe.list_payments"],
+                "result_delivery": "deliver"
+            }
         },
         "schedule": { "kind": "once", "at": "2999-01-01T00:00:00", "timezone": "UTC" }
     });
@@ -309,6 +363,16 @@ async fn structured_trigger_create_persists_contract_and_frozen_prompt() {
     )
     .await
     .expect("structured trigger created");
+    assert_eq!(output["authoring_status"], "complete");
+    assert!(
+        output["next_action"]
+            .as_str()
+            .is_some_and(
+                |guidance| guidance.contains("Do not call trigger_create again")
+                    && guidance.contains("unless the user explicitly asks")
+            ),
+        "successful persistence must give the model an explicit terminal authoring outcome: {output}"
+    );
     assert_eq!(output["trigger"]["execution_contract"]["version"], 1);
 
     let records = repository
@@ -341,7 +405,10 @@ async fn preflight_less_path_rejects_restrictive_policy_and_persists_nothing() {
             "success_criteria": ["Include every failure"],
             "output_instructions": "Return Markdown",
             "no_result_text": "No failed payments",
-            "policy": { "allowed_capability_ids": ["stripe.list_payments"] }
+            "policy": {
+                "allowed_capability_ids": ["stripe.list_payments"],
+                "result_delivery": "deliver"
+            }
         },
         "schedule": { "kind": "once", "at": "2999-01-01T00:00:00", "timezone": "UTC" }
     });
@@ -559,17 +626,27 @@ fn trigger_output_includes_active_hold_when_present() {
 // caller" rule. The guard runs before input parsing, so the mutation-denial
 // cases pass an empty body deliberately.
 
+use ironclaw_event_log::{DurableEventLog, InMemoryDurableEventLog, RuntimeEvent};
 use ironclaw_host_api::{
-    ids::{InvocationId, ProductKind, RoutineId, RunId, UserId},
+    ids::{ExtensionId, InvocationId, ProductKind, RoutineId, RunId, UserId},
     invocation::InvocationOrigin,
+    runtime::RuntimeKind,
 };
 use ironclaw_triggers::InMemoryTriggerRepository;
+use ironclaw_triggers::{
+    ClaimDueFireOutcome, ClaimManualFireRequest, ClearActiveFireRequest, FireAcceptedRequest,
+    TriggerCapabilityCallFact, TriggerCapabilityCallFactsCompleteness,
+    TriggerCapabilityCallFactsError, TriggerCapabilityCallFactsRead,
+    TriggerCapabilityCallFactsScope, TriggerCapabilityCallFactsSource, TriggerCapabilityCallStatus,
+    TriggerRunHistoryStatus,
+};
 
 const MUTATION_CAPABILITIES: &[&str] = &[
     TRIGGER_CREATE_CAPABILITY_ID,
     TRIGGER_REMOVE_CAPABILITY_ID,
     TRIGGER_PAUSE_CAPABILITY_ID,
     TRIGGER_RESUME_CAPABILITY_ID,
+    TRIGGER_RUN_CAPABILITY_ID,
 ];
 
 fn once_create_input(name: &str) -> Value {
@@ -586,7 +663,324 @@ fn origin_test_handler(create_hook: Arc<dyn TriggerCreateHook>) -> TriggerManage
         create_hook,
         clock: Arc::new(SystemTriggerManagementClock),
         active_run_lookup: Arc::new(MissingTriggerActiveRunLookup),
+        capability_call_facts: Arc::new(MissingTriggerCapabilityCallFactsSource),
+        manual_fire_runner: Arc::new(MissingTriggerManualFireRunner),
     }
+}
+
+struct StaticCapabilityCallFactsSource {
+    facts: Vec<TriggerCapabilityCallFact>,
+}
+
+struct CountingCapabilityCallFactsSource {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl TriggerCapabilityCallFactsSource for CountingCapabilityCallFactsSource {
+    async fn capability_calls_for_run(
+        &self,
+        _scope: &TriggerCapabilityCallFactsScope,
+        _run_id: TurnRunId,
+    ) -> Result<TriggerCapabilityCallFactsRead, TriggerCapabilityCallFactsError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(TriggerCapabilityCallFactsRead {
+            facts: Vec::new(),
+            completeness: TriggerCapabilityCallFactsCompleteness::Complete,
+        })
+    }
+}
+
+#[async_trait]
+impl TriggerCapabilityCallFactsSource for StaticCapabilityCallFactsSource {
+    async fn capability_calls_for_run(
+        &self,
+        _scope: &TriggerCapabilityCallFactsScope,
+        _run_id: TurnRunId,
+    ) -> Result<TriggerCapabilityCallFactsRead, TriggerCapabilityCallFactsError> {
+        Ok(TriggerCapabilityCallFactsRead {
+            facts: self.facts.clone(),
+            completeness: TriggerCapabilityCallFactsCompleteness::Complete,
+        })
+    }
+}
+
+async fn seed_completed_trigger_run(
+    handler: &TriggerManagementToolHandler,
+    repository: &InMemoryTriggerRepository,
+    run_id: TurnRunId,
+) -> TriggerId {
+    let created = dispatch_with_origin(
+        handler,
+        Some(InvocationOrigin::LoopRun(RunId::new())),
+        TRIGGER_CREATE_CAPABILITY_ID,
+        once_create_input("projected-facts-routine"),
+    )
+    .await
+    .expect("seed routine");
+    let trigger_id = TriggerId::parse(
+        created.output["trigger"]["trigger_id"]
+            .as_str()
+            .expect("trigger id"),
+    )
+    .expect("valid trigger id");
+    let now = Utc::now();
+    let fire_slot = match repository
+        .claim_manual_fire(ClaimManualFireRequest {
+            tenant_id: created_scope().tenant_id,
+            trigger_id,
+            now,
+        })
+        .await
+        .expect("claim manual fire")
+    {
+        ClaimDueFireOutcome::Claimed(claimed) => claimed.fire_slot,
+        other => panic!("expected claimed fire, got {other:?}"),
+    };
+    repository
+        .mark_fire_accepted(FireAcceptedRequest {
+            tenant_id: created_scope().tenant_id,
+            trigger_id,
+            fire_slot,
+            run_id,
+            thread_id: ironclaw_host_api::ids::ThreadId::new(uuid::Uuid::new_v4().to_string())
+                .expect("thread id"),
+            submitted_at: now,
+        })
+        .await
+        .expect("accept fire");
+    repository
+        .clear_active_fire(ClearActiveFireRequest {
+            tenant_id: created_scope().tenant_id,
+            trigger_id,
+            fire_slot,
+            run_id,
+            status: TriggerRunHistoryStatus::Ok,
+        })
+        .await
+        .expect("complete fire");
+    trigger_id
+}
+
+#[tokio::test]
+async fn trigger_status_reports_exact_call_facts_without_grading_the_run() {
+    let repository = Arc::new(InMemoryTriggerRepository::default());
+    let run_id = TurnRunId::new();
+    let first_call_id = InvocationId::new();
+    let second_call_id = InvocationId::new();
+    let neighboring_call_id = InvocationId::new();
+    let handler = TriggerManagementToolHandler {
+        repository: repository.clone(),
+        create_hook: Arc::new(NoopTriggerCreateHook),
+        clock: Arc::new(SystemTriggerManagementClock),
+        active_run_lookup: Arc::new(MissingTriggerActiveRunLookup),
+        capability_call_facts: Arc::new(StaticCapabilityCallFactsSource {
+            facts: vec![
+                TriggerCapabilityCallFact {
+                    invocation_id: first_call_id,
+                    run_id,
+                    capability_id: CapabilityId::new("gmail.search").expect("capability id"),
+                    status: TriggerCapabilityCallStatus::Completed,
+                    error_kind: None,
+                },
+                TriggerCapabilityCallFact {
+                    invocation_id: second_call_id,
+                    run_id,
+                    capability_id: CapabilityId::new("slack.send").expect("capability id"),
+                    status: TriggerCapabilityCallStatus::Failed,
+                    error_kind: Some("provider_error".to_string()),
+                },
+                TriggerCapabilityCallFact {
+                    invocation_id: neighboring_call_id,
+                    run_id: TurnRunId::new(),
+                    capability_id: CapabilityId::new("calendar.list").expect("capability id"),
+                    status: TriggerCapabilityCallStatus::Completed,
+                    error_kind: None,
+                },
+            ],
+        }),
+        manual_fire_runner: Arc::new(MissingTriggerManualFireRunner),
+    };
+    let trigger_id = seed_completed_trigger_run(&handler, &repository, run_id).await;
+
+    let result = dispatch_with_origin(
+        &handler,
+        Some(InvocationOrigin::LoopRun(RunId::new())),
+        TRIGGER_STATUS_CAPABILITY_ID,
+        json!({"trigger_id": trigger_id.to_string(), "run_id": run_id.to_string()}),
+    )
+    .await
+    .expect("read exact run status");
+
+    assert_eq!(result.output["run"]["status"], "ok");
+    assert_eq!(
+        result.output["run"]["capability_calls"]["availability"],
+        "available"
+    );
+    assert_eq!(
+        result.output["run"]["capability_calls"]["items"],
+        json!([
+            {
+                "invocation_id": first_call_id.to_string(),
+                "capability_id": "gmail.search",
+                "status": "completed"
+            },
+            {
+                "invocation_id": second_call_id.to_string(),
+                "capability_id": "slack.send",
+                "status": "failed",
+                "error_kind": "provider_error"
+            }
+        ])
+    );
+    assert!(result.output.get("assessment").is_none());
+    assert!(result.output["run"].get("assessment").is_none());
+    assert!(
+        !result.output["run"]["capability_calls"]["items"]
+            .to_string()
+            .contains(&neighboring_call_id.to_string()),
+        "facts from a neighboring run must be excluded"
+    );
+}
+
+#[tokio::test]
+async fn projected_facts_flow_through_trigger_status_without_claiming_completeness() {
+    let repository = Arc::new(InMemoryTriggerRepository::default());
+    let event_log = Arc::new(InMemoryDurableEventLog::new());
+    let run_id = TurnRunId::new();
+    let selected_call_id = InvocationId::new();
+    let mut event_scope = created_scope();
+    event_scope.invocation_id = selected_call_id;
+    let mut selected_event = RuntimeEvent::capability_activity_succeeded(
+        event_scope.clone(),
+        CapabilityId::new("gmail.search").expect("capability id"),
+        ExtensionId::new("google").expect("provider id"),
+        RuntimeKind::Script,
+        42,
+    );
+    selected_event.parent_invocation_id = Some(InvocationId::from_uuid(run_id.as_uuid()));
+    event_log
+        .append(selected_event)
+        .await
+        .expect("append selected-run event");
+
+    let handler = TriggerManagementToolHandler {
+        repository: repository.clone(),
+        create_hook: Arc::new(NoopTriggerCreateHook),
+        clock: Arc::new(SystemTriggerManagementClock),
+        active_run_lookup: Arc::new(MissingTriggerActiveRunLookup),
+        capability_call_facts: projected_trigger_capability_call_facts_source(event_log.clone()),
+        manual_fire_runner: Arc::new(MissingTriggerManualFireRunner),
+    };
+    let trigger_id = seed_completed_trigger_run(&handler, &repository, run_id).await;
+
+    let observed = dispatch_with_origin(
+        &handler,
+        Some(InvocationOrigin::LoopRun(RunId::new())),
+        TRIGGER_STATUS_CAPABILITY_ID,
+        json!({"trigger_id": trigger_id.to_string(), "run_id": run_id.to_string()}),
+    )
+    .await
+    .expect("read projected facts through trigger-status handler");
+    assert_eq!(
+        observed.output["run"]["capability_calls"]["availability"],
+        "incomplete"
+    );
+    assert_eq!(
+        observed.output["run"]["capability_calls"]["items"][0]["invocation_id"],
+        selected_call_id.to_string()
+    );
+
+    for _ in 0..ironclaw_event_projections::MAX_PROJECTION_PAGE_LIMIT {
+        event_scope.invocation_id = InvocationId::new();
+        let mut event = RuntimeEvent::capability_activity_succeeded(
+            event_scope.clone(),
+            CapabilityId::new("gmail.search").expect("capability id"),
+            ExtensionId::new("google").expect("provider id"),
+            RuntimeKind::Script,
+            1,
+        );
+        event.parent_invocation_id = Some(InvocationId::from_uuid(run_id.as_uuid()));
+        event_log
+            .append(event)
+            .await
+            .expect("append overflow event");
+    }
+
+    let truncated = dispatch_with_origin(
+        &handler,
+        Some(InvocationOrigin::LoopRun(RunId::new())),
+        TRIGGER_STATUS_CAPABILITY_ID,
+        json!({"trigger_id": trigger_id.to_string(), "run_id": run_id.to_string()}),
+    )
+    .await
+    .expect("read truncated projection through trigger-status handler");
+    assert_eq!(
+        truncated.output["run"]["capability_calls"],
+        json!({"availability": "unavailable"})
+    );
+}
+
+fn created_scope() -> ResourceScope {
+    ResourceScope::local_default(
+        UserId::new("trigger-origin-user").expect("user"),
+        InvocationId::new(),
+    )
+    .expect("scope")
+}
+
+#[tokio::test]
+async fn trigger_list_does_not_query_capability_call_facts() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler = TriggerManagementToolHandler {
+        repository: Arc::new(InMemoryTriggerRepository::default()),
+        create_hook: Arc::new(NoopTriggerCreateHook),
+        clock: Arc::new(SystemTriggerManagementClock),
+        active_run_lookup: Arc::new(MissingTriggerActiveRunLookup),
+        capability_call_facts: Arc::new(CountingCapabilityCallFactsSource {
+            calls: Arc::clone(&calls),
+        }),
+        manual_fire_runner: Arc::new(MissingTriggerManualFireRunner),
+    };
+    dispatch_with_origin(
+        &handler,
+        Some(InvocationOrigin::LoopRun(RunId::new())),
+        TRIGGER_CREATE_CAPABILITY_ID,
+        once_create_input("list-without-facts"),
+    )
+    .await
+    .expect("seed routine");
+
+    dispatch_with_origin(
+        &handler,
+        Some(InvocationOrigin::LoopRun(RunId::new())),
+        TRIGGER_LIST_CAPABILITY_ID,
+        json!({}),
+    )
+    .await
+    .expect("list routines");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the broad list path must not replay exact-run facts"
+    );
+}
+
+#[tokio::test]
+async fn unavailable_capability_call_facts_are_not_reported_as_an_empty_observation() {
+    let output = capability_calls_output(
+        &MissingTriggerCapabilityCallFactsSource,
+        &created_scope(),
+        Some(TurnRunId::new()),
+    )
+    .await;
+
+    assert_eq!(output, json!({"availability": "unavailable"}));
+    assert!(
+        output.get("items").is_none(),
+        "unavailable projection data must not look like an observed empty call list"
+    );
 }
 
 async fn dispatch_with_origin(
@@ -694,7 +1088,7 @@ async fn interactive_and_product_origins_may_create_a_routine() {
 
 #[tokio::test]
 async fn scheduled_origin_may_still_list_routines() {
-    // Read-only `trigger_list` is never denied — only the four mutations are.
+    // Read-only `trigger_list` is never denied — only the mutations are.
     let handler = origin_test_handler(Arc::new(NoopTriggerCreateHook));
     let result = dispatch_with_origin(
         &handler,
@@ -707,6 +1101,228 @@ async fn scheduled_origin_may_still_list_routines() {
     assert!(
         result.output["triggers"].is_array(),
         "trigger_list must return a triggers array under a scheduled origin"
+    );
+}
+
+#[derive(Debug)]
+struct FixedManualFireRunner {
+    outcome: TriggerManualFireOutcome,
+}
+
+#[derive(Debug, Default)]
+struct RecordingManualFireRunner {
+    calls: std::sync::Mutex<Vec<(TenantId, TriggerId)>>,
+}
+
+#[async_trait]
+impl TriggerManualFireRunner for RecordingManualFireRunner {
+    async fn run_manual_fire(
+        &self,
+        tenant_id: TenantId,
+        trigger_id: TriggerId,
+        _now: DateTime<Utc>,
+    ) -> Result<TriggerManualFireOutcome, TriggerError> {
+        self.calls
+            .lock()
+            .expect("manual fire calls lock")
+            .push((tenant_id, trigger_id));
+        Ok(TriggerManualFireOutcome::Submitted {
+            run_id: TurnRunId::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl TriggerManualFireRunner for FixedManualFireRunner {
+    async fn run_manual_fire(
+        &self,
+        _tenant_id: ironclaw_host_api::ids::TenantId,
+        _trigger_id: TriggerId,
+        _now: DateTime<Utc>,
+    ) -> Result<TriggerManualFireOutcome, TriggerError> {
+        Ok(self.outcome.clone())
+    }
+}
+
+async fn caller_scoped_trigger_fixture()
+-> (Arc<InMemoryTriggerRepository>, ResourceScope, TriggerId) {
+    let scope = ResourceScope::local_default(
+        UserId::new("trigger-run-user").expect("user"),
+        InvocationId::new(),
+    )
+    .expect("scope");
+    let trigger_id = TriggerId::new();
+    let now = Utc::now();
+    let record = TriggerRecord {
+        trigger_id,
+        tenant_id: scope.tenant_id.clone(),
+        creator_user_id: scope.user_id.clone(),
+        agent_id: scope.agent_id.clone(),
+        project_id: scope.project_id.clone(),
+        name: "manual-run-target".to_string(),
+        source: TriggerSourceKind::Schedule,
+        schedule: TriggerSchedule::Cron {
+            expression: "0 9 * * *".to_string(),
+            timezone: "UTC".to_string(),
+        },
+        prompt: "run the routine".to_string(),
+        execution_spec: None,
+        delivery_target: None,
+        state: TriggerState::Scheduled,
+        next_run_at: now + chrono::Duration::hours(8),
+        last_run_at: None,
+        last_fired_slot: None,
+        last_status: None,
+        active_fire_slot: None,
+        active_run_ref: None,
+        created_at: now,
+    };
+    let repository = Arc::new(InMemoryTriggerRepository::default());
+    repository
+        .upsert_trigger(record)
+        .await
+        .expect("seed caller-scoped trigger");
+    (repository, scope, trigger_id)
+}
+
+#[tokio::test]
+async fn trigger_run_returns_typed_input_issues_for_bad_and_unknown_ids() {
+    let (repository, scope, _) = caller_scoped_trigger_fixture().await;
+    let runner = FixedManualFireRunner {
+        outcome: TriggerManualFireOutcome::NotFound,
+    };
+
+    for input in [
+        json!({}),
+        json!({"trigger_id": "not-an-id"}),
+        json!({
+            "trigger_id": TriggerId::new().to_string()
+        }),
+    ] {
+        let error = run_trigger(&*repository, &runner, &scope, input, Utc::now())
+            .await
+            .expect_err("bad or unknown trigger id must be rejected");
+        let FirstPartyCapabilityError::Dispatch {
+            kind,
+            detail: Some(detail),
+            ..
+        } = error
+        else {
+            panic!("expected structured dispatch input failure");
+        };
+        assert_eq!(kind, RuntimeDispatchErrorKind::InputEncode);
+        let ironclaw_host_api::dispatch::DispatchFailureDetail::InvalidInput { issues } = *detail
+        else {
+            panic!("expected invalid-input detail");
+        };
+        assert!(!issues.is_empty(), "input failure must carry typed issues");
+    }
+}
+
+#[tokio::test]
+async fn trigger_run_maps_active_and_paused_outcomes_to_safe_failures() {
+    let (repository, scope, trigger_id) = caller_scoped_trigger_fixture().await;
+    for (outcome, expected_kind, expected_summary) in [
+        (
+            TriggerManualFireOutcome::AlreadyActive {
+                active_fire_slot: Some(Utc::now()),
+                active_run_ref: None,
+            },
+            RuntimeDispatchErrorKind::OperationFailed,
+            "trigger is already running",
+        ),
+        (
+            TriggerManualFireOutcome::Paused,
+            RuntimeDispatchErrorKind::PolicyDenied,
+            "paused trigger cannot be run",
+        ),
+        (
+            TriggerManualFireOutcome::Completed,
+            RuntimeDispatchErrorKind::OperationFailed,
+            "completed trigger cannot be run",
+        ),
+    ] {
+        let runner = FixedManualFireRunner { outcome };
+        let error = run_trigger(
+            &*repository,
+            &runner,
+            &scope,
+            json!({"trigger_id": trigger_id.to_string()}),
+            Utc::now(),
+        )
+        .await
+        .expect_err("non-started manual fire must be model-visible failure");
+        let FirstPartyCapabilityError::Dispatch {
+            kind, safe_summary, ..
+        } = error
+        else {
+            panic!("expected dispatch failure");
+        };
+        assert_eq!(kind, expected_kind);
+        assert_eq!(safe_summary.as_deref(), Some(expected_summary));
+    }
+}
+
+#[tokio::test]
+async fn trigger_run_maps_submitted_outcome_to_bounded_success() {
+    let (repository, scope, trigger_id) = caller_scoped_trigger_fixture().await;
+    let run_id = ironclaw_turns::TurnRunId::new();
+    let runner = FixedManualFireRunner {
+        outcome: TriggerManualFireOutcome::Submitted { run_id },
+    };
+
+    let output = run_trigger(
+        &*repository,
+        &runner,
+        &scope,
+        json!({"trigger_id": trigger_id.to_string()}),
+        Utc::now(),
+    )
+    .await
+    .expect("manual trigger fire succeeds");
+
+    assert_eq!(output["trigger_id"], trigger_id.to_string());
+    assert_eq!(output["status"], "submitted");
+    assert_eq!(output["run_id"], run_id.to_string());
+}
+
+#[tokio::test]
+async fn trigger_run_rejects_a_target_outside_the_full_caller_scope() {
+    let (repository, scope, trigger_id) = caller_scoped_trigger_fixture().await;
+    let mut record = repository
+        .get_trigger(scope.tenant_id.clone(), trigger_id)
+        .await
+        .expect("load trigger")
+        .expect("trigger exists");
+    record.creator_user_id = UserId::new("different-user").expect("valid user");
+    record.agent_id = Some(AgentId::new("different-agent").expect("valid agent"));
+    record.project_id = Some(ProjectId::new("different-project").expect("valid project"));
+    repository
+        .upsert_trigger(record)
+        .await
+        .expect("replace trigger scope");
+    let runner = RecordingManualFireRunner::default();
+
+    let error = run_trigger(
+        &*repository,
+        &runner,
+        &scope,
+        json!({"trigger_id": trigger_id.to_string()}),
+        Utc::now(),
+    )
+    .await
+    .expect_err("a trigger outside the caller scope must be hidden");
+    let FirstPartyCapabilityError::Dispatch { kind, .. } = error else {
+        panic!("expected dispatch failure");
+    };
+    assert_eq!(kind, RuntimeDispatchErrorKind::InputEncode);
+    assert!(
+        runner
+            .calls
+            .lock()
+            .expect("manual fire calls lock")
+            .is_empty(),
+        "scope rejection must happen before manual-fire dispatch"
     );
 }
 

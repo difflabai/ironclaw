@@ -65,19 +65,25 @@ impl TurnEventProjectionSource for TurnEventProjectionFromProcessJournal {
     }
 }
 
-pub(super) fn turn_scope_from_process_scope(scope: ResourceScope) -> Result<TurnScope, TurnError> {
+/// The `TurnScope` a process-journal `ResourceScope` names — the run's
+/// owner slot included. Publication recovery rebuilds run keys from journal
+/// commits with this, so a run's rows are read from the mount they live in.
+pub fn turn_scope_from_process_scope(scope: ResourceScope) -> Result<TurnScope, TurnError> {
     let Some(thread_id) = scope.thread_id else {
         return Err(TurnError::InvalidRequest {
             reason: "process scope filter for agent turns requires thread_id".to_string(),
         });
     };
     if scope.user_id.as_str() == SYSTEM_RESERVED_ID {
-        Ok(TurnScope::new(
-            scope.tenant_id,
-            scope.agent_id,
-            scope.project_id,
-            thread_id,
-        ))
+        // The `__system__` owner slot is where ownerless (unbound) runs
+        // physically live: reconstructing them as `Ownerless` keeps every
+        // downstream thread read on that same slot. Reconstructing as
+        // actor-fallback would re-point reads at `owners/<actor>` — a
+        // subtree the run never wrote.
+        let mut scope =
+            TurnScope::new(scope.tenant_id, scope.agent_id, scope.project_id, thread_id);
+        scope.thread_owner = ironclaw_host_api::turn::TurnThreadOwner::Ownerless;
+        Ok(scope)
     } else {
         Ok(TurnScope::new_with_owner(
             scope.tenant_id,

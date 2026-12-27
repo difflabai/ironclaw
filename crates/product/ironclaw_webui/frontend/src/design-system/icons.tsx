@@ -1,3 +1,4 @@
+import type { ComponentPropsWithoutRef } from "react";
 
 const paths = {
   attach: (<><path
@@ -33,6 +34,8 @@ const paths = {
     /></>),
 
   edit: (<><path d="M4.8 19.2h4.4L19 9.4a2.5 2.5 0 0 0-3.5-3.5L5.7 15.7l-.9 3.5Z" /><path d="m13.8 7.6 2.6 2.6" /></>),
+
+  eye: (<><path d="M3.5 12s3.2-6 8.5-6 8.5 6 8.5 6-3.2 6-8.5 6-8.5-6-8.5-6Z" /><path d="M12 9.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5Z" /></>),
 
   file: (<><path d="M6.5 3.5h7.2L18 7.8v12.7H6.5v-17Z" /><path
       d="M13.7 3.5V8H18"
@@ -137,9 +140,30 @@ const paths = {
     /></>),
 };
 
-export function Icon({ name, className = "", strokeWidth = 1.7 }) {
+export type IconName = string;
+
+// Canonical list of the glyphs `Icon` can render, derived from `paths` so the
+// gallery/selector can never drift from the supported names. `Icon` still
+// accepts any string and falls back to `spark` for an unknown name.
+export const iconNames = Object.keys(paths) as IconName[];
+
+export type IconProps = Omit<
+  ComponentPropsWithoutRef<"svg">,
+  "children" | "strokeWidth"
+> & {
+  name: IconName;
+  strokeWidth?: number | string;
+};
+
+export function Icon({
+  name,
+  className = "",
+  strokeWidth = 1.7,
+  ...rest
+}: IconProps) {
   return (
     <svg
+      {...rest}
       aria-hidden="true"
       className={className}
       viewBox="0 0 24 24"

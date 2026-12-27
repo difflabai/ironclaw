@@ -4,10 +4,10 @@
 //!    must never grow a `telegram_bot` / `telegram_personal` /
 //!    `telegram_channel` companion identity (the pattern #6116's
 //!    `reborn_retired_taxonomy` gate pins for Slack).
-//! 2. The Reborn context stays free of the v1 pairing surface: no
-//!    `/api/pairing/` route literals in `crates/` or the webui v2 frontend.
-//!    Telegram declares `device_link`, so its authenticated linked account is
-//!    the channel identity and no generated-code pairing service is exposed.
+//! 2. The workspace-bot channel and personal linked-account tools use separate
+//!    ceremonies on the same extension: generated-code pairing binds the bot
+//!    actor, while device link grants the caller's MTProto account.
+//! 3. The Reborn context stays free of the retired v1 `/api/pairing/` routes.
 
 #[allow(dead_code)]
 mod ratchet_support;
@@ -171,27 +171,33 @@ fn generic_extension_lifecycle_has_no_telegram_knowledge() {
 }
 
 #[test]
-fn telegram_device_link_is_the_only_personal_channel_connection_ceremony() {
+fn telegram_bot_pairing_and_personal_device_link_remain_independent() {
     let manifest = crate_path(
         &workspace_root(),
         "crates/extensions/packages/telegram/manifest.toml",
     );
     let source = std::fs::read_to_string(&manifest).expect("Telegram manifest readable");
     let channel_connection = source
-        .split("[channel.connection]")
+        .split("\n[channel.connection]\n")
         .nth(1)
-        .and_then(|tail| tail.split("[channel.connection.notices]").next())
+        .and_then(|tail| tail.split("\n[channel.connection.notices]\n").next())
         .expect("Telegram channel connection section");
+    let auth = source
+        .split("\n[auth.telegram]\n")
+        .nth(1)
+        .and_then(|tail| tail.split("\n[[tools]]\n").next())
+        .expect("Telegram auth section");
 
     assert!(
-        channel_connection.contains("strategy = \"device_link\""),
-        "Telegram must derive channel identity from its authenticated linked device"
+        channel_connection.contains("strategy = \"web_generated_code\"")
+            && channel_connection
+                .contains("deep_link_template = \"https://t.me/{bot_username}?start={code}\"")
+            && channel_connection.contains("inbound_code_prefixes = [\"/start\"]"),
+        "Telegram bot identity must use the generic generated-code pairing ceremony"
     );
     assert!(
-        !channel_connection.contains("web_generated_code")
-            && !channel_connection.contains("deep_link_template")
-            && !channel_connection.contains("inbound_code_prefixes"),
-        "Telegram must not retain generated-code pairing metadata"
+        auth.contains("method = \"device_link\""),
+        "Telegram personal-account tools must keep the independent device-link ceremony"
     );
 }
 
@@ -437,4 +443,120 @@ fn reborn_context_free_of_v1_pairing_routes() {
          /api/webchat/v2/extensions/{{extension_id}}/pairing/{{action}}):\n{}",
         offenders.join("\n")
     );
+}
+
+/// The Bot API command menu (`setMyCommands`, run as a manifest
+/// `activation_calls` recipe) must publish exactly the commands the channel
+/// declares — same names, same order, and the descriptions the product
+/// command registry owns — so the menu can never advertise a command the
+/// admission list would refuse, hide one it accepts, or carry stale copy
+/// after the registry is reworded. Telegram's own grammar (1-32 chars of
+/// `a-z0-9_`, description 1-256 chars) is checked here too, because a
+/// violation only surfaces as a runtime activation failure otherwise. The
+/// clearing half must exist as a `deactivation_calls` recipe, not merely be
+/// allowlisted.
+#[test]
+fn telegram_command_menu_matches_the_declared_channel_commands() {
+    let manifest_path = crate_path(
+        &workspace_root(),
+        "crates/extensions/packages/telegram/manifest.toml",
+    );
+    let manifest: toml::Table = std::fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", manifest_path.display()))
+        .parse()
+        .expect("telegram manifest parses as TOML");
+
+    let channel = manifest.get("channel").expect("[channel] section");
+    let declared: Vec<&str> = channel["commands"]
+        .as_array()
+        .expect("[channel] commands list")
+        .iter()
+        .map(|value| value.as_str().expect("command name"))
+        .collect();
+
+    let activation_calls = channel["ingress"]["activation_calls"]
+        .as_array()
+        .expect("[[channel.ingress.activation_calls]] declared");
+    let menu_call = activation_calls
+        .iter()
+        .find(|call| {
+            call["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("/setMyCommands"))
+        })
+        .expect("a setMyCommands activation call");
+    let menu = menu_call["body"]["commands"]
+        .as_array()
+        .expect("setMyCommands body commands");
+
+    let menu_names: Vec<&str> = menu
+        .iter()
+        .map(|entry| entry["command"].as_str().expect("menu command name"))
+        .collect();
+    assert_eq!(
+        menu_names, declared,
+        "the command menu must mirror [channel] commands exactly"
+    );
+    let registry: Vec<ironclaw_assistant::ProductCommandDescriptor> =
+        ironclaw_assistant::product_command_descriptors().collect();
+    for entry in menu {
+        let name = entry["command"].as_str().expect("menu command name");
+        assert!(
+            (1..=32).contains(&name.chars().count())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+            "Bot API command name grammar violated: {name:?}"
+        );
+        let description = entry["description"].as_str().expect("menu description");
+        assert!(
+            (1..=256).contains(&description.chars().count()),
+            "Bot API description bounds violated for {name:?}"
+        );
+        let owner = registry
+            .iter()
+            .find(|descriptor| descriptor.name == name)
+            .unwrap_or_else(|| panic!("menu command /{name} is not in the product registry"));
+        assert_eq!(
+            description, owner.description,
+            "menu description for /{name} must match the product command registry \
+             (crates/product/ironclaw_assistant/src/commands.rs) — reword both together"
+        );
+    }
+
+    // The clearing half must EXIST as a recipe; the egress allowlist alone
+    // (checked below) would keep passing after the recipe was deleted.
+    let deactivation_calls = channel["ingress"]["deactivation_calls"]
+        .as_array()
+        .expect("[[channel.ingress.deactivation_calls]] declared");
+    assert!(
+        deactivation_calls.iter().any(|call| {
+            call["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("/deleteMyCommands"))
+        }),
+        "deactivation must clear the command menu with a deleteMyCommands recipe"
+    );
+
+    // Both menu calls must be on the egress allowlist, or activation fails
+    // closed at resolve_vendor_call_target.
+    let egress_paths: Vec<&str> = channel["egress"]
+        .as_array()
+        .expect("[[channel.egress]]")
+        .iter()
+        .flat_map(|target| {
+            target
+                .get("paths")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .map(|value| value.as_str().expect("egress path"))
+        .collect();
+    for suffix in ["/setMyCommands", "/deleteMyCommands"] {
+        assert!(
+            egress_paths.iter().any(|path| path.ends_with(suffix)),
+            "egress allowlist must cover {suffix}"
+        );
+    }
 }

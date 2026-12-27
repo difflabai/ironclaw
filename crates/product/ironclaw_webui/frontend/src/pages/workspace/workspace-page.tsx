@@ -1,9 +1,10 @@
 import { useNavigate, useOutletContext, useParams } from "react-router";
 import { Button } from "../../design-system/button";
+import { InlineNotice } from "../../design-system/inline-notice";
 import { StatusPill } from "../../design-system/primitives";
 import React from "react";
+import { PageScroll, PageStack } from "../../layout/page-shell";
 import { useT } from "../../lib/i18n";
-import { FeedbackBanner } from "../projects/components/feedback-banner";
 import { WorkspaceDirectory } from "./components/workspace-directory";
 import { WorkspaceSidebar } from "./components/workspace-sidebar";
 import { WorkspaceViewer } from "./components/workspace-viewer";
@@ -42,9 +43,8 @@ export function WorkspacePage() {
   );
 
   return (
-    <div className="flex h-full flex-col overflow-y-auto">
-      <div className="v2-page-entrance flex-1 p-4 sm:p-6">
-        <div className="flex h-full min-h-0 flex-col space-y-5">
+    <PageScroll>
+      <PageStack className="flex h-full min-h-0 flex-col">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0">
               <div className="flex items-center gap-2">
@@ -68,17 +68,20 @@ export function WorkspacePage() {
 
           {workspace.error &&
           (
-            <div
-              role="alert"
-              className="rounded-xl border border-red-400/30 bg-red-500/10 px-4 py-3 text-sm text-red-200"
-            >
+            <InlineNotice tone="danger" role="alert">
               {workspace.error.message}
-            </div>
+            </InlineNotice>
           )}
-          <FeedbackBanner
-            result={workspace.result}
-            onDismiss={workspace.clearResult}
-          />
+          {workspace.result && (
+            <InlineNotice
+              tone={workspace.result.type === "success" ? "success" : workspace.result.type === "error" ? "danger" : "info"}
+              role={workspace.result.type === "error" ? "alert" : "status"}
+              onDismiss={workspace.clearResult}
+              dismissLabel={t("projects.feedback.dismiss")}
+            >
+              {workspace.result.message}
+            </InlineNotice>
+          )}
 
           <div
             className="grid min-h-0 flex-1 gap-5 xl:grid-cols-[340px_minmax(0,1fr)]"
@@ -115,8 +118,7 @@ export function WorkspacePage() {
                   />
                 )}
           </div>
-        </div>
-      </div>
-    </div>
+      </PageStack>
+    </PageScroll>
   );
 }

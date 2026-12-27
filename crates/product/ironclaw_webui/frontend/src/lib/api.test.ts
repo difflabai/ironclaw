@@ -1,6 +1,10 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { afterEach, test } from "vitest";
+import {
+  createMemoryStorage,
+  replaceBrowserGlobal,
+} from "../test-support/browser-mocks";
+import type { DynamicTestValue } from "../test-support/dynamic-test-types";
 
 import {
   attachmentUrl,
@@ -17,19 +21,39 @@ import {
   queryOperatorLogs,
   renameAutomation,
   resumeAutomation,
-  getNotificationSetupStatus,
+  runAutomation,
   setNotificationChannels,
   setupExtension,
-  enableNotificationSetup,
-  disableNotificationSetup,
 } from "./api";
+import {
+  disableNotificationSetup,
+  enableNotificationSetup,
+  getNotificationSetupStatus,
+} from "./notification-setup-api";
 
 const originalFetch = globalThis.fetch;
-const originalSessionStorage = globalThis.sessionStorage;
+const restoreBrowserGlobals: Array<() => void> = [];
+
+function installSessionToken(token: string) {
+  restoreBrowserGlobals.push(
+    replaceBrowserGlobal(
+      "sessionStorage",
+      createMemoryStorage(token ? { ironclaw_token: token } : {}),
+    ),
+  );
+}
+
+function installWindowOrigin(origin: string) {
+  restoreBrowserGlobals.push(
+    replaceBrowserGlobal("window", { location: { origin } }),
+  );
+}
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
-  globalThis.sessionStorage = originalSessionStorage;
+  while (restoreBrowserGlobals.length > 0) {
+    restoreBrowserGlobals.pop()?.();
+  }
 });
 
 function withCryptoGlobal(replacement, run) {
@@ -43,7 +67,7 @@ function withCryptoGlobal(replacement, run) {
     if (prior) {
       Object.defineProperty(globalThis, "crypto", prior);
     } else {
-      delete globalThis.crypto;
+      Reflect.deleteProperty(globalThis, "crypto");
     }
   };
   try {
@@ -70,12 +94,8 @@ function withCryptoGlobal(replacement, run) {
 
 test("listAutomations reads through the v2 automations route", async () => {
   const calls = [];
-  globalThis.sessionStorage = {
-    getItem: () => "token-1",
-    setItem: () => {},
-    removeItem: () => {},
-  };
-  globalThis.window = { location: { origin: "http://localhost" } };
+  installSessionToken("token-1");
+  installWindowOrigin("http://localhost");
   globalThis.fetch = async (path, options) => {
     calls.push({ path, options });
     return new Response(JSON.stringify({ automations: [] }), {
@@ -100,12 +120,8 @@ test("eventStreamRequest keeps the bearer out of the stream URL", () => {
   );
   const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
   try {
-    globalThis.sessionStorage = {
-      getItem: () => "token-1",
-      setItem: () => {},
-      removeItem: () => {},
-    };
-    globalThis.window = { location: { origin: "http://localhost" } };
+    installSessionToken("token-1");
+    installWindowOrigin("http://localhost");
 
     const request = eventStreamRequest({
       threadId: "thread/needs encoding",
@@ -133,11 +149,7 @@ function restoreGlobal(name, descriptor) {
 }
 
 test("listAutomations propagates api errors from the automations route", async () => {
-  globalThis.sessionStorage = {
-    getItem: () => "",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installSessionToken("");
   globalThis.fetch = async () =>
     new Response("temporarily unavailable", {
       status: 503,
@@ -145,7 +157,7 @@ test("listAutomations propagates api errors from the automations route", async (
       headers: { "content-type": "text/plain" },
     });
 
-  await assert.rejects(listAutomations({ limit: 50 }), (error) => {
+  await assert.rejects(listAutomations({ limit: 50 }), (error: DynamicTestValue) => {
     assert.equal(error.name, "ApiError");
     assert.equal(error.status, 503);
     assert.equal(error.statusText, "Service Unavailable");
@@ -157,12 +169,8 @@ test("listAutomations propagates api errors from the automations route", async (
 test("log queries forward abort signals to both caller and operator endpoints", async () => {
   const calls = [];
   const controller = new AbortController();
-  globalThis.sessionStorage = {
-    getItem: () => "token-1",
-    setItem: () => {},
-    removeItem: () => {},
-  };
-  globalThis.window = { location: { origin: "http://localhost" } };
+  installSessionToken("token-1");
+  installWindowOrigin("http://localhost");
   globalThis.fetch = async (path, options) => {
     calls.push({ path, options });
     return new Response(JSON.stringify({ logs: { entries: [] } }), {
@@ -181,14 +189,11 @@ test("log queries forward abort signals to both caller and operator endpoints", 
   assert.equal(calls[1].options.signal, controller.signal);
 });
 
-test("listThreads can request approval-only threads", async () => {
+test("listThreads passes pagination and candidate-thread filters", async () => {
   const calls = [];
   const controller = new AbortController();
-  globalThis.sessionStorage = {
-    getItem: () => "token-1",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installSessionToken("token-1");
+  installWindowOrigin("http://localhost");
   globalThis.fetch = async (path, options) => {
     calls.push({ path, options });
     return new Response(JSON.stringify({ threads: [] }), {
@@ -199,7 +204,6 @@ test("listThreads can request approval-only threads", async () => {
 
   const response = await listThreads({
     limit: 100,
-    needsApproval: true,
     candidateThreadId: "thread-active",
     signal: controller.signal,
   });
@@ -208,18 +212,14 @@ test("listThreads can request approval-only threads", async () => {
   assert.equal(calls.length, 1);
   assert.equal(
     calls[0].path,
-    "/api/webchat/v2/threads?limit=100&needs_approval=true&candidate_thread_id=thread-active",
+    "/api/webchat/v2/threads?limit=100&candidate_thread_id=thread-active",
   );
   assert.equal(calls[0].options.signal, controller.signal);
 });
 
 test("automation mutations use encoded v2 automation routes", async () => {
   const calls = [];
-  globalThis.sessionStorage = {
-    getItem: () => "token-1",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installSessionToken("token-1");
   globalThis.fetch = async (path, options) => {
     calls.push({ path, options });
     return new Response(JSON.stringify({ updated: true }), {
@@ -228,6 +228,7 @@ test("automation mutations use encoded v2 automation routes", async () => {
     });
   };
 
+  await runAutomation({ automationId: "automation/needs encoding" });
   await pauseAutomation({ automationId: "automation/needs encoding" });
   await resumeAutomation({ automationId: "automation/needs encoding" });
   await renameAutomation({
@@ -236,38 +237,39 @@ test("automation mutations use encoded v2 automation routes", async () => {
   });
   await deleteAutomation({ automationId: "automation/needs encoding" });
 
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 5);
   assert.equal(
     calls[0].path,
-    "/api/webchat/v2/automations/automation%2Fneeds%20encoding/pause",
+    "/api/webchat/v2/automations/automation%2Fneeds%20encoding/run",
   );
   assert.equal(calls[0].options.method, "POST");
   assert.equal(
     calls[1].path,
-    "/api/webchat/v2/automations/automation%2Fneeds%20encoding/resume",
+    "/api/webchat/v2/automations/automation%2Fneeds%20encoding/pause",
   );
   assert.equal(calls[1].options.method, "POST");
   assert.equal(
     calls[2].path,
-    "/api/webchat/v2/automations/automation%2Fneeds%20encoding",
+    "/api/webchat/v2/automations/automation%2Fneeds%20encoding/resume",
   );
   assert.equal(calls[2].options.method, "POST");
-  assert.equal(calls[2].options.body, JSON.stringify({ name: "Renamed status" }));
   assert.equal(
     calls[3].path,
     "/api/webchat/v2/automations/automation%2Fneeds%20encoding",
   );
-  assert.equal(calls[3].options.method, "DELETE");
+  assert.equal(calls[3].options.method, "POST");
+  assert.equal(calls[3].options.body, JSON.stringify({ name: "Renamed status" }));
+  assert.equal(
+    calls[4].path,
+    "/api/webchat/v2/automations/automation%2Fneeds%20encoding",
+  );
+  assert.equal(calls[4].options.method, "DELETE");
   assert.equal(calls[0].options.headers.get("Authorization"), "Bearer token-1");
 });
 
 test("setupExtension includes a client action id", async () => {
   const calls = [];
-  globalThis.sessionStorage = {
-    getItem: () => "",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installSessionToken("");
   globalThis.fetch = async (path, options) => {
     calls.push({ path, options });
     return new Response(JSON.stringify({ success: true }), {
@@ -299,11 +301,7 @@ test("setupExtension serializes a generated client action id", async () => {
     configurable: true,
     writable: true,
   });
-  globalThis.sessionStorage = {
-    getItem: () => "",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installSessionToken("");
   globalThis.fetch = async (path, options) => {
     calls.push({ path, options });
     return new Response(JSON.stringify({ success: true }), {
@@ -335,11 +333,7 @@ test("setupExtension serializes a generated client action id", async () => {
 
 test("setNotificationChannels posts the full-replace target_ids body with no other wire fields", async () => {
   const calls = [];
-  globalThis.sessionStorage = {
-    getItem: () => "",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installSessionToken("");
   globalThis.fetch = async (path, options) => {
     calls.push({ path, options });
     return new Response(JSON.stringify({ channels: [] }), {
@@ -360,11 +354,7 @@ test("setNotificationChannels posts the full-replace target_ids body with no oth
 
 test("setNotificationChannels rejects an omitted targetIds instead of posting a destructive clear-all", async () => {
   let fetchCalled = false;
-  globalThis.sessionStorage = {
-    getItem: () => "",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installSessionToken("");
   globalThis.fetch = async () => {
     fetchCalled = true;
     throw new Error("fetch should not be called");
@@ -391,11 +381,7 @@ test("setNotificationChannels rejects an omitted targetIds instead of posting a 
 
 test("setNotificationChannels sends an explicit empty array as the intentional clear-all", async () => {
   const calls = [];
-  globalThis.sessionStorage = {
-    getItem: () => "",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installSessionToken("");
   globalThis.fetch = async (path, options) => {
     calls.push({ path, options });
     return new Response(JSON.stringify({ channels: [] }), {
@@ -415,17 +401,14 @@ test("setNotificationChannels sends an explicit empty array as the intentional c
 
 test("automation state mutations reject before fetch when automation id is missing", async () => {
   let fetchCalled = false;
-  globalThis.sessionStorage = {
-    getItem: () => "token-1",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installSessionToken("token-1");
   globalThis.fetch = async () => {
     fetchCalled = true;
     throw new Error("fetch should not be called");
   };
 
   await assert.rejects(pauseAutomation(), /automationId is required/);
+  await assert.rejects(runAutomation(), /automationId is required/);
   await assert.rejects(resumeAutomation({}), /automationId is required/);
   await assert.rejects(renameAutomation({ name: "Renamed" }), /automationId is required/);
   await assert.rejects(
@@ -438,11 +421,7 @@ test("automation state mutations reject before fetch when automation id is missi
 
 test("deleteThread sends DELETE to the encoded thread route", async () => {
   const calls = [];
-  globalThis.sessionStorage = {
-    getItem: () => "token-1",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installSessionToken("token-1");
   globalThis.fetch = async (path, options) => {
     calls.push({ path, options });
     return new Response(
@@ -469,11 +448,7 @@ test("deleteThread sends DELETE to the encoded thread route", async () => {
 
 test("deleteThread rejects before fetch when thread id is missing", async () => {
   let fetchCalled = false;
-  globalThis.sessionStorage = {
-    getItem: () => "token-1",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installSessionToken("token-1");
   globalThis.fetch = async () => {
     fetchCalled = true;
     throw new Error("fetch should not be called");
@@ -503,12 +478,8 @@ test("attachmentUrl fails fast when a part is missing", () => {
 // The SPA's CSP is `img-src 'self' data:`, so a blob URL was refused and the
 // thumbnail never rendered. Reverting to `URL.createObjectURL` would throw here.
 test("fetchAttachmentDataUrl returns a data URL and never mints a blob URL", async () => {
-  globalThis.window = { location: { origin: "https://app.test" } };
-  globalThis.sessionStorage = {
-    getItem: () => "token-1",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installWindowOrigin("https://app.test");
+  installSessionToken("token-1");
   globalThis.fetch = async () =>
     new Response(new Uint8Array([1, 2, 3, 4]), {
       status: 200,
@@ -522,32 +493,35 @@ test("fetchAttachmentDataUrl returns a data URL and never mints a blob URL", asy
   globalThis.URL.createObjectURL = () => {
     throw new Error("blob: URLs violate the SPA CSP img-src 'self' data:");
   };
-  globalThis.FileReader = class {
-    readAsDataURL() {
-      this.result = "data:image/png;base64,AQIDBA==";
-      if (this.onload) this.onload();
-    }
-  };
+  const restoreFileReader = replaceBrowserGlobal(
+    "FileReader",
+    class FakeFileReader {
+      result = "";
+      onload: (() => void) | null = null;
+
+      readAsDataURL() {
+        this.result = "data:image/png;base64,AQIDBA==";
+        if (this.onload) this.onload();
+      }
+    },
+  );
 
   try {
     const url = await fetchAttachmentDataUrl(
       attachmentUrl({ threadId: "t1", messageId: "m1", attachmentId: "a1" }),
     );
-    assert.ok(url.startsWith("data:"), `expected a data URL, got ${url}`);
+    assert.ok(typeof url === "string" && url.startsWith("data:"), `expected a data URL, got ${url}`);
   } finally {
     globalThis.URL.createObjectURL = priorCreateObjectURL;
+    restoreFileReader();
   }
 });
 
 // The bearer is a critical sink: an off-origin attachment URL must be rejected
 // before the token is attached.
 test("fetchAttachmentBlob rejects an off-origin URL before sending the bearer", async () => {
-  globalThis.window = { location: { origin: "https://app.test" } };
-  globalThis.sessionStorage = {
-    getItem: () => "token-1",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installWindowOrigin("https://app.test");
+  installSessionToken("token-1");
   let fetchCalled = false;
   globalThis.fetch = async () => {
     fetchCalled = true;
@@ -556,7 +530,7 @@ test("fetchAttachmentBlob rejects an off-origin URL before sending the bearer", 
 
   await assert.rejects(
     fetchAttachmentBlob("https://evil.example/steal"),
-    (error) => error.name === "ApiError" && error.status === 400,
+    (error: DynamicTestValue) => error.name === "ApiError" && error.status === 400,
   );
   assert.equal(fetchCalled, false);
 });
@@ -608,11 +582,7 @@ test("clientActionId falls back when global crypto is null", () => {
 
 test("getNotificationSetupStatus reads the channel's generic status route", async () => {
   const calls = [];
-  globalThis.sessionStorage = {
-    getItem: () => "",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installSessionToken("");
   globalThis.fetch = async (path, options) => {
     calls.push({ path, options });
     return new Response(
@@ -634,6 +604,7 @@ test("getNotificationSetupStatus reads the channel's generic status route", asyn
 
   assert.equal(calls.length, 1);
   assert.equal(calls[0].path, "/api/webchat/v2/channels/some-channel/notifications");
+  assert.equal(calls[0].options.cache, "no-store");
   assert.equal(status.requires_setup, true);
   assert.equal(status.detail.bootstrap.vapid_public_key, "k");
   await assert.rejects(getNotificationSetupStatus(), /extensionId is required/);
@@ -642,14 +613,15 @@ test("getNotificationSetupStatus reads the channel's generic status route", asyn
 
 test("enableNotificationSetup posts the channel-opaque payload to the enable route", async () => {
   const calls = [];
-  globalThis.sessionStorage = {
-    getItem: () => "",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installSessionToken("");
   globalThis.fetch = async (path, options) => {
     calls.push({ path, options });
-    return new Response(JSON.stringify({ enabled: true }), {
+    return new Response(JSON.stringify({
+      extension_id: "some-channel",
+      requires_setup: true,
+      enabled: true,
+      detail: { registrations: [] },
+    }), {
       status: 200,
       headers: { "content-type": "application/json" },
     });
@@ -684,14 +656,15 @@ test("enableNotificationSetup posts the channel-opaque payload to the enable rou
 
 test("disableNotificationSetup posts the channel-opaque payload to the disable route", async () => {
   const calls = [];
-  globalThis.sessionStorage = {
-    getItem: () => "",
-    setItem: () => {},
-    removeItem: () => {},
-  };
+  installSessionToken("");
   globalThis.fetch = async (path, options) => {
     calls.push({ path, options });
-    return new Response(JSON.stringify({ enabled: false }), {
+    return new Response(JSON.stringify({
+      extension_id: "some-channel",
+      requires_setup: true,
+      enabled: false,
+      detail: { registrations: [] },
+    }), {
       status: 200,
       headers: { "content-type": "application/json" },
     });

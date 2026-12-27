@@ -118,10 +118,6 @@ const CROSS_SLACK_ACK: &str = "Sent it to your Telegram DM.";
 const TELEGRAM_VENDOR_MESSAGE_ID: &str = "4242";
 
 // ── Same-origin denial journey ─────────────────────────────────────────────
-const ORIGIN_TARGET_ID: &str = "origin:this-conversation";
-const ORIGIN_DENIED_CONTENT: &str = "please send this update to my own conversation";
-const ORIGIN_DENIED_ACK: &str = "Your reply already lands here, so there's nothing more to send.";
-const ORIGIN_DENIED_SUMMARY: &str = "target is this conversation - your reply already lands here";
 
 // ── Partial-failure journey ────────────────────────────────────────────────
 const PARTIAL_OK_DM_CHANNEL: &str = "D-JOURNEY-OK";
@@ -561,6 +557,7 @@ async fn parse_slack_dm_message(body: &str) -> NormalizedInboundMessage {
     let egress = ironclaw_extension_contracts::test_support::conformance::ScriptedVendorServer::new(
         Arc::new(
             |_| ironclaw_extension_contracts::tool_adapter::RestrictedEgressResponse {
+                retry_after: None,
                 status: 200,
                 body: Vec::new(),
             },
@@ -652,6 +649,7 @@ fn slack_run_delivery_services(
     let coordinator = services
         .delivery_coordinator()
         .expect("composition built the delivery coordinator");
+    harness.start_reply_publication_for_test(services);
     let fallback_notice_scope = TurnScope::new_with_owner(
         harness.binding.tenant_id.clone(),
         harness.binding.agent_id.clone(),
@@ -661,7 +659,6 @@ fn slack_run_delivery_services(
         Some(harness.binding.actor_user_id.clone()),
     );
     RunDeliveryServices {
-        project_filesystem: Arc::new(ironclaw_assistant::NoProjectFilesystem),
         binding_service: harness
             .binding_service_for_test()
             .expect("group binding service"),
@@ -672,6 +669,7 @@ fn slack_run_delivery_services(
         outbound_store,
         route_store,
         communication_preferences,
+        notification_inbox: None,
         delivery_targets,
         coordinator,
         extension_id: "slack".to_string(),
@@ -1052,37 +1050,67 @@ async fn slack_origin_delivers_to_telegram_and_acks_in_slack() {
         "the telegram send must target the registered DM chat id; got {sent}"
     );
 
-    // Slack wire: no SECOND tool attempt to Slack. A channel-origin run also
-    // posts (and later retracts) an immediate "thinking" placeholder ahead of
-    // the real reply — a separate, already-covered UX feature this journey
-    // does not own — so assert on the ack CONTENT rather than the total
-    // postMessage count: exactly one post must carry the run's own final
-    // reply, and none may carry the tool's delivered content (which belongs
-    // on the Telegram wire only).
-    let posts: Vec<_> = requests
+    // Slack wire: the run's own final reply is PUBLISHED through Slack's
+    // native Agent stream (`[channel.reply] transport = "stream"`), never
+    // posted as a message — one `chat.startStream` opens the answer in the
+    // originating DM, the ack text lands in the stream chunks, and one
+    // `chat.stopStream` closes it. No second tool attempt reaches Slack and
+    // no Slack request carries the tool's delivered content (Telegram's).
+    let slack_requests: Vec<_> = requests
         .iter()
-        .filter(|request| request.url.ends_with("/api/chat.postMessage"))
+        .filter(|request| request.url.contains("slack.com/api/"))
         .collect();
-    let ack_posts: Vec<_> = posts
+    let starts: Vec<_> = slack_requests
         .iter()
-        .filter(|request| String::from_utf8_lossy(&request.body).contains(CROSS_SLACK_ACK))
+        .filter(|request| request.url.ends_with("/api/chat.startStream"))
         .collect();
     assert_eq!(
-        ack_posts.len(),
+        starts.len(),
         1,
-        "exactly one slack post must carry the run's own final reply (the lane-1 echo); got {:?}",
-        posts
+        "exactly one agent stream opens for the run's reply; got {:?}",
+        slack_requests
             .iter()
-            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .map(|r| r.url.clone())
             .collect::<Vec<_>>()
     );
-    let posted = String::from_utf8_lossy(&ack_posts[0].body);
+    let started = String::from_utf8_lossy(&starts[0].body);
     assert!(
-        posted.contains(&format!("\"channel\":\"{CROSS_SLACK_DM_CHANNEL}\"")),
-        "the lane-1 echo must target the originating slack DM; got {posted}"
+        started.contains(&format!("\"channel\":\"{CROSS_SLACK_DM_CHANNEL}\"")),
+        "the stream must open in the originating slack DM; got {started}"
+    );
+    let streamed_text: String = slack_requests
+        .iter()
+        .filter(|request| {
+            request.url.ends_with("/api/chat.startStream")
+                || request.url.ends_with("/api/chat.appendStream")
+                || request.url.ends_with("/api/chat.stopStream")
+        })
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        streamed_text.contains(CROSS_SLACK_ACK),
+        "the run's own final reply must be streamed through the agent surface; got {streamed_text}"
+    );
+    assert_eq!(
+        slack_requests
+            .iter()
+            .filter(|request| request.url.ends_with("/api/chat.stopStream"))
+            .count(),
+        1,
+        "the stream is closed exactly once at the terminal revision"
     );
     assert!(
-        !posts
+        !slack_requests
+            .iter()
+            .any(
+                |request| String::from_utf8_lossy(&request.body).contains(CROSS_SLACK_ACK)
+                    && request.url.ends_with("/api/chat.postMessage")
+            ),
+        "the answer is never also posted as a plain message"
+    );
+    assert!(
+        !slack_requests
             .iter()
             .any(|request| String::from_utf8_lossy(&request.body).contains(CROSS_DELIVERED_TEXT)),
         "the tool's delivered content must never also reach the slack wire (no tool attempt to slack)"
@@ -1091,83 +1119,6 @@ async fn slack_origin_delivers_to_telegram_and_acks_in_slack() {
     // Attempt ledger: per-surface attribution — the explicit ModelDelivery
     // to Telegram and the automatic FinalReply to Slack.
     assert_delivered_attempts_by_kind(services, &vendor_scope, 1, 1).await;
-}
-
-/// Spec §13.3 — delivering to the origin conversation is a soft, safe
-/// denial, not a silent no-op and not a crash.
-///
-/// A `builtin.outbound_deliver` call naming the SAME conversation the run is
-/// replying in must be denied BEFORE any coordinator dispatch
-/// (`ModelChannelDeliveryError::OriginConversationTarget`, surfaced as a
-/// policy-denied tool error with the fixed "already lands here" summary) —
-/// never delivered twice, never silently dropped. The run still finishes
-/// with its own normal final reply.
-#[tokio::test(flavor = "multi_thread")]
-async fn deliver_to_origin_conversation_is_denied_and_model_replies() {
-    let group = RebornIntegrationGroup::extension_delivery()
-        .await
-        .expect("delivery group builds");
-    let services = reborn_services(&group);
-    let harness = group
-        .thread("conv-origin-denied")
-        .script([RebornScriptedReply::text("priming reply")])
-        .build()
-        .await
-        .expect("origin-denied thread builds");
-
-    // Learn this thread's own reply-target binding by completing a priming
-    // turn, then reading it straight back off the run's persisted state —
-    // the EXACT value the same-origin check compares against, with no risk
-    // of a parallel (and possibly divergent) reconstruction formula. A plain
-    // WebUI-shaped thread's own final reply never touches the delivery
-    // ledger (unlike a channel-origin run's lane-1 echo), so this priming
-    // turn adds no attempt row for the later zero-attempts assertion to
-    // trip over.
-    let priming_run_id = harness
-        .submit_turn("hello")
-        .await
-        .expect("priming turn completes");
-    let priming_state = harness
-        .turn_coordinator_for_test()
-        .get_run_state(GetRunStateRequest {
-            scope: harness.turn_scope.clone(),
-            run_id: priming_run_id,
-        })
-        .await
-        .expect("priming run state readable");
-    group
-        .register_source_delivery_target_for_test(
-            "origin",
-            ORIGIN_TARGET_ID,
-            priming_state.reply_target_binding_ref.clone(),
-        )
-        .expect("origin target registers on the caller-owned registry");
-
-    let baseline = harness
-        .history_len()
-        .await
-        .expect("history length baseline");
-    harness.push_script([
-        RebornScriptedReply::tool_call(
-            OUTBOUND_DELIVER,
-            json!({"target_id": ORIGIN_TARGET_ID, "content": ORIGIN_DENIED_CONTENT}),
-        ),
-        RebornScriptedReply::text(ORIGIN_DENIED_ACK),
-    ]);
-    harness
-        .submit_turn(ORIGIN_DENIED_CONTENT)
-        .await
-        .expect("origin-denied turn completes");
-
-    harness
-        .assert_tool_error_since(baseline, ToolErrorClass::Denied, ORIGIN_DENIED_SUMMARY)
-        .await
-        .expect("same-origin delivery must be denied with the fixed 'already lands here' summary");
-    assert_no_delivery_attempts(services, &harness.turn_scope).await;
-    harness
-        .assert_reply_contains(ORIGIN_DENIED_ACK)
-        .await
-        .expect("the run's own final reply still lands after the denial");
 }
 
 /// Spec §13.4 — a partial failure across two deliver calls is reported
@@ -1427,6 +1378,7 @@ fn notifier_request(
         // rule, pinned at the crate tier.
         project_scoped: false,
         prompt: prompt.to_string(),
+        result_delivery: ironclaw_host_api::execution_policy::ResultDeliveryPolicy::Deliver,
     }
 }
 

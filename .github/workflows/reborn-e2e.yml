@@ -88,6 +88,7 @@ jobs:
   changes:
     name: Detect Reborn E2E scope
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       has_e2e_scope: ${{ steps.non_diff.outputs.has_e2e_scope || steps.diff.outputs.has_e2e_scope }}
     steps:
@@ -96,7 +97,7 @@ jobs:
       - id: non_diff
         if: github.event_name != 'merge_group' && github.event_name != 'pull_request'
         run: echo "has_e2e_scope=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'merge_group' || github.event_name == 'pull_request'
         with:
           fetch-depth: 0
@@ -131,9 +132,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      RUSTFLAGS: "-C linker=clang -C link-arg=--ld-path=/usr/bin/mold"
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
+      # Full-runtime debug futures exceed libtest's default thread stack in
+      # merged-state runs. Match the root Reborn lane's measured headroom;
+      # job-level and identical across the hermetic lanes so this job shares
+      # reborn-tests.yml's `reborn-hermetic` cache key (see its crate-tests).
+      RUST_MIN_STACK: "67108864"
     strategy:
       fail-fast: false
       matrix:
@@ -144,24 +147,29 @@ jobs:
           - substrates
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-
-      - name: Install mold and clang
-        run: |
-          scripts/ci/install-ci-apt-packages.sh clang mold
-          test -x /usr/bin/mold
+        uses: ./.github/actions/setup-rust
+        with:
+          mold: true
 
       - name: Restore Rust cache
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: reborn-e2e-${{ matrix.group }}
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          # The same hermetic stable+mold build as every guarded Tests (Reborn)
+          # lane, so the four groups share that workflow's `reborn-hermetic`
+          # lineage instead of minting four 1.3-1.5 GB per-group entries.
+          # Restore-only: a shared key is written once per lockfile by the
+          # first job to finish, so only the jobs that build the complete
+          # integration-test closure (root partitions and QA replay in
+          # reborn-tests.yml) may save it; a small group finishing first would
+          # otherwise pin a partial dependency set.
+          shared-key: reborn-hermetic
+          save-if: false
 
       - name: Run deterministic Reborn Rust gate
         env:
@@ -183,7 +191,7 @@ jobs:
       IRONCLAW_HERMETIC_SUITE_SKIP_PREPARE: "1"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Live canary validates and tests the PR head SHA, so publish the
           # reusable binary for that same immutable commit. Merge-group runs
@@ -192,13 +200,13 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        uses: ./.github/actions/setup-rust
 
       - name: Enable pnpm for setup-node cache
         run: corepack enable pnpm
 
       - name: Install Node.js for WebUI bundle build
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: "pnpm"
@@ -230,14 +238,14 @@ jobs:
           pnpm install --frozen-lockfile
 
       - name: Install Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: tests/e2e/pyproject.toml
 
       - name: Restore Rust cache
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: reborn-e2e-webui-v2-smoke
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -317,7 +325,7 @@ jobs:
 
       - name: Upload product-surface coverage matrix
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: product-surface-coverage-${{ steps.product_surface_coverage.outputs.source_commit }}
           path: artifacts/product-surface-coverage/
@@ -361,7 +369,7 @@ jobs:
           echo "product_ref=${product_ref}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload Reborn SSO test binary
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reborn-webui-v2-sso-binary-${{ steps.live_canary_binary.outputs.product_ref }}
           path: artifacts/reborn-webui-v2-sso-binary/
@@ -370,7 +378,7 @@ jobs:
           retention-days: 1
 
       - name: Upload live-canary binary
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reborn-webui-v2-binary-${{ steps.live_canary_binary.outputs.product_ref }}
           path: artifacts/reborn-webui-v2-binary/
@@ -409,20 +417,31 @@ jobs:
             shard: "2/4 3/4"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || (github.event_name == 'pull_request' && github.event.pull_request.head.sha) || github.sha }}
           persist-credentials: false
 
+      # This lane runs a prebuilt binary and compiles nothing, but
+      # run-hermetic-test-process.sh probes `rustc --print sysroot` to put the
+      # toolchain's bin on the child PATH and exits 1 if it cannot resolve one.
+      # Inside the repo that probe hits rust-toolchain.toml, so rustup installed
+      # the pinned toolchain lazily, mid-lane, once per shard — which is where
+      # `component download failed for rustfmt: could not rename 'downloaded'
+      # file` came from. Installing once, up front, as a real step removes the
+      # lazy install; every other hermetic lane already does this.
+      - name: Install Rust
+        uses: ./.github/actions/setup-rust
+
       - name: Download default Reborn E2E binary
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: reborn-webui-v2-binary-${{ needs.webui-v2-smoke.outputs.product_ref }}
           path: artifacts/reborn-webui-v2-binary
 
       - name: Download Reborn SSO test binary
         if: matrix.kind == 'browser'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: reborn-webui-v2-sso-binary-${{ needs.webui-v2-smoke.outputs.product_ref }}
           path: artifacts/reborn-webui-v2-sso-binary
@@ -450,7 +469,7 @@ jobs:
           touch target/debug/.ironclaw-reborn-openai-compat.stamp
 
       - name: Install Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -475,11 +494,15 @@ jobs:
 
       - name: Install Playwright browser
         if: matrix.kind == 'browser'
-        run: playwright install --with-deps chromium
+        # `playwright install --with-deps` shells out to apt as root, so it
+        # inherits the same stall-forever failure as the mold/clang step. The
+        # cache above covers only the browser tarball -- a cache hit still runs
+        # the apt transaction -- so bound the whole thing.
+        run: timeout --signal=INT --kill-after=30s 8m playwright install --with-deps chromium
 
       - name: Checkout pinned Emulate fork
         if: matrix.kind == 'provider'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: serrrfirat/emulate
           ref: c85da1ed9b4e1c9cbdcd9b9ec7af2aac93f5ea9e
@@ -492,7 +515,7 @@ jobs:
 
       - name: Install Node.js for Emulate
         if: matrix.kind == 'provider'
-        uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: "pnpm"
@@ -510,6 +533,7 @@ jobs:
           LANE: ${{ matrix.lane }}
           PROVIDER_SHARD: ${{ matrix.shard }}
           IRONCLAW_EMULATE_CLI: ${{ github.workspace }}/.emulate/packages/emulate/dist/index.js
+          IRONCLAW_E2E_ARTIFACT_DIR: ${{ runner.temp }}/e2e-artifacts
         run: |
           set -euo pipefail
           case "${LANE}" in
@@ -617,15 +641,24 @@ jobs:
 
       - name: Upload screenshots on failure
         if: matrix.kind == 'browser' && failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reborn-webui-v2-screenshots
           path: tests/e2e/screenshots/
           if-no-files-found: ignore
 
+      - name: Upload E2E diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reborn-e2e-${{ matrix.lane }}-diagnostics
+          path: ${{ runner.temp }}/e2e-artifacts/
+          if-no-files-found: ignore
+
   reborn-e2e:
     name: Reborn E2E
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     if: always()
     needs:
       - changes
@@ -634,7 +667,7 @@ jobs:
       - webui-v2-test-lanes
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check Reborn E2E jobs

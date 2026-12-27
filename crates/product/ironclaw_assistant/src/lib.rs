@@ -54,6 +54,7 @@ mod inbound_turn;
 pub mod inspector_store;
 mod ledger;
 mod lifecycle;
+pub mod memory_scheduled_ops;
 mod model_channel_delivery;
 mod notification_channel_resolution;
 mod outbound_delivery;
@@ -64,8 +65,25 @@ mod project_create_capability;
 pub mod projection;
 mod reborn_services;
 mod run_delivery;
+
+/// Test-only access to the stable Inbox identity used by production run
+/// notification publishers and lifecycle resolvers.
+#[cfg(any(test, feature = "test-support"))]
+pub fn run_notification_inbox_id_for_test(
+    run_id: ironclaw_host_api::turn::TurnRunId,
+    kind: ironclaw_notifications::NotificationKind,
+    lifecycle_ref: Option<&str>,
+) -> Result<ironclaw_notifications::NotificationId, ironclaw_notifications::NotificationInboxError>
+{
+    run_delivery::run_notification_inbox_id(run_id, kind, lifecycle_ref)
+}
+mod run_outcome_observer;
 mod scoped_fs;
 mod steering;
+mod suggestions;
+mod suggestions_observer;
+mod suggestions_store;
+mod unbound_turn;
 mod workflow;
 
 pub use project_create_capability::{PROJECT_CREATE_CAPABILITY_ID, project_create_capability};
@@ -118,6 +136,11 @@ pub use blocked_auth_resume::BlockedAuthResumeFanout;
 pub use channel_workflow::{
     ChannelWorkflowDeliveryServices, ChannelWorkflowIdentity, RebornChannelWorkflowFactory,
     RebornChannelWorkflowServices, build_session_inbound_ledger, channel_conversation_services,
+};
+pub use run_outcome_observer::{
+    ApprovalNotificationBackfillProcessCommitObserver,
+    AuthNotificationBackfillProcessCommitObserver, ResourceBlockBackfillProcessCommitObserver,
+    RunOutcomeProcessCommitObserver,
 };
 // The conversation-binding family moved to
 // `ironclaw_product_contracts::binding` (§12.11 D-A): the channel host's
@@ -222,6 +245,12 @@ pub use delivery_coordinator::{
     DeliveryCoordinator, DeliveryIntent, DeliveryRetryPolicy, NoDeliveryRegistrations,
     NoReplyContext, NoticeDeliveryRequest,
 };
+// Reply publication rides the same coordinator: composition wires it through
+// these, and integration harnesses register their own reply targets.
+pub use delivery_coordinator::publication::{
+    ReplyPublicationError, ReplyPublicationSettings, ReplyPublicationWiring,
+    ReplyTargetRegistration,
+};
 pub use outbound_delivery::{ProductOutboundTargetResolver, VerifiedProductOutboundTargetMetadata};
 // The generic run-delivery components (§5.4): channel hosts wire these over
 // the coordinator; vendor residue enters only through the ports.
@@ -239,8 +268,9 @@ pub use run_delivery::notifications::{
     resolve_user_notification_targets,
 };
 pub use run_delivery::{
-    DeliveredChannelMessage, RunDeliveryError, RunDeliveryObserver, RunDeliveryServices,
-    RunDeliverySettings, TriggeredRunDeliveryDriver, triggered_run_delivery_settings,
+    DeliveredChannelMessage, PreSubmitFailureInboxNotifier, RunDeliveryError, RunDeliveryObserver,
+    RunDeliveryServices, RunDeliverySettings, TriggeredRunDeliveryDriver,
+    triggered_run_delivery_settings,
 };
 // `TriggeredRunDeliveryRequest` is deliberately absent: it moved to
 // `ironclaw_outbound` with the `TriggeredRunDelivery` port it crosses
@@ -248,6 +278,9 @@ pub use run_delivery::{
 // Adapter, projection, and event DTOs are re-exported from
 // `ironclaw_host_api::product_adapter` above so product terminals consume a
 // single product service.
+pub use reborn_services::run_artifact::timings::{
+    RunArtifactIterationTiming, RunArtifactTimingTotals, RunArtifactTimings, RunArtifactToolTiming,
+};
 pub use reborn_services::{
     ADMIN_CONFIGURATION_REPLACE_CAPABILITY, ADMIN_CONFIGURATION_REPLACE_CAPABILITY_ID,
     ADMIN_CONFIGURATION_VIEW, ADMIN_THREAD_SCRAPE_ARTIFACT_VIEW,
@@ -263,10 +296,11 @@ pub use reborn_services::{
     AUTOMATION_LIST_DEFAULT_PAGE_SIZE, AUTOMATION_LIST_MAX_PAGE_SIZE, AUTOMATION_PAUSE_CAPABILITY,
     AUTOMATION_PAUSE_CAPABILITY_ID, AUTOMATION_PAUSE_COMMAND, AUTOMATION_RENAME_CAPABILITY,
     AUTOMATION_RENAME_CAPABILITY_ID, AUTOMATION_RENAME_COMMAND, AUTOMATION_RESUME_CAPABILITY,
-    AUTOMATION_RESUME_CAPABILITY_ID, AUTOMATION_RESUME_COMMAND,
-    AUTOMATION_RUN_HISTORY_DEFAULT_PAGE_SIZE, AUTOMATION_RUN_HISTORY_MAX_PAGE_SIZE,
-    AUTOMATIONS_VIEW, AutomationListRequest, AutomationProductService, CANCEL_RUN_COMMAND,
-    CREATE_THREAD_COMMAND, ChannelInboundSurfaceAdmission, ChannelInboundSurfaceOutcome,
+    AUTOMATION_RESUME_CAPABILITY_ID, AUTOMATION_RESUME_COMMAND, AUTOMATION_RUN_CAPABILITY,
+    AUTOMATION_RUN_CAPABILITY_ID, AUTOMATION_RUN_COMMAND, AUTOMATION_RUN_HISTORY_DEFAULT_PAGE_SIZE,
+    AUTOMATION_RUN_HISTORY_MAX_PAGE_SIZE, AUTOMATIONS_VIEW, AutomationListRequest,
+    AutomationProductService, CANCEL_RUN_COMMAND, CREATE_THREAD_COMMAND,
+    ChannelInboundSurfaceAdmission, ChannelInboundSurfaceOutcome,
     ChannelInboundSurfaceRejectedAdmission, ChannelInboundSurfaceRequest,
     ChannelNotificationSetupService, DeliveryClientBootstrap, DeliveryClientBootstrapError,
     EXTENSION_ACTIVATE_CAPABILITY, EXTENSION_ACTIVATE_CAPABILITY_ID, EXTENSION_IMPORT_CAPABILITY,
@@ -323,6 +357,7 @@ pub use reborn_services::{
     RebornAttachmentRequest, RebornAuthAccount, RebornAutomationActiveHold,
     RebornAutomationHoldReason, RebornAutomationInfo, RebornAutomationMutationResponse,
     RebornAutomationRecentRunInfo, RebornAutomationRecentRunStatus, RebornAutomationRequest,
+    RebornAutomationRunMutationResult, RebornAutomationRunMutationStatus,
     RebornAutomationRunStatus, RebornAutomationSource, RebornAutomationState,
     RebornCancelRunResponse, RebornChannelConnectAction, RebornChannelConnectStrategy,
     RebornCommandRejection, RebornCreateProjectRequest, RebornCreateThreadResponse,
@@ -366,7 +401,7 @@ pub use reborn_services::{
     RebornTimelineResponse, RebornTraceCreditsResponse, RebornTraceHoldAuthorizeProductRequest,
     RebornTraceHoldAuthorizeResponse, RebornUpdateMemberRoleRequest, RebornUpdateProjectRequest,
     RebornVendorAuthAccounts, RegistrationChannelNotificationSetupService, RunArtifactLogs,
-    RunArtifactMessage, RunArtifactRedaction, RunArtifactToolCall,
+    RunArtifactMessage, RunArtifactRedaction, RunArtifactRunTimings, RunArtifactToolCall,
     SKILL_AUTO_ACTIVATE_LEARNED_SET_CAPABILITY, SKILL_AUTO_ACTIVATE_LEARNED_SET_CAPABILITY_ID,
     SKILL_AUTO_ACTIVATE_SET_CAPABILITY, SKILL_AUTO_ACTIVATE_SET_CAPABILITY_ID, SKILL_CONTENT_VIEW,
     SKILL_INSTALL_CAPABILITY, SKILL_INSTALL_CAPABILITY_ID, SKILL_REMOVE_CAPABILITY,
@@ -384,6 +419,11 @@ pub use reborn_services::{
     outbound_delivery_synthetic_provider, outbound_delivery_targets_list_input_schema,
     parse_notification_channels_set_input, parse_outbound_delivery_targets_list_input,
     set_notification_channels_for_model,
+};
+pub use suggestions_observer::SuggestionsProcessCommitObserver;
+pub use suggestions_store::{FilesystemSuggestionsStore, SuggestionsStore};
+pub use unbound_turn::{
+    UnboundTurnError, UnboundTurnOutcome, UnboundTurnService, UnboundTurnSubmission,
 };
 
 pub use product_surface_inbound::{

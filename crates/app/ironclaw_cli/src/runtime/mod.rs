@@ -661,8 +661,9 @@ fn with_binary_host_extension_bindings_from_bundles(
     crate::first_party::assert_first_party_bundles_present(&first_party_bundles)?;
     let channel_extensions =
         native_extensions::bundled_channel_extensions(web_app_vapid_subject_from_env());
-    let services_input =
-        services_input.with_channel_extension_bindings(channel_extensions.bindings);
+    let services_input = services_input
+        .with_channel_extension_bindings(channel_extensions.bindings)
+        .with_session_reply_channel(channel_extensions.session_reply_channel);
     Ok(services_input
         .with_native_extension_factories(native_extensions::bundled_native_extension_factories())
         .with_first_party_bundles(first_party_bundles)
@@ -787,6 +788,22 @@ pub(crate) fn build_services_input_with_options(
         app_id: optional_nonempty_env("MEMORY_MEM0_APP_ID"),
     };
     services_input = services_input.with_memory_provider_connection(memory_provider_connection);
+
+    // Scheduled memory upkeep (#7276 / #7664), from the `[memory]` section
+    // only — no env override, matching `provider` and `admin_overrides` rather
+    // than the mem0 connection fields. This is an override of the cadence the
+    // bound provider declares for itself; absent lets the declaration decide.
+    // The config layer already rejects a `0` sentinel.
+    if let Some(interval_turns) = config_file
+        .as_ref()
+        .and_then(|file| file.memory.as_ref())
+        .and_then(|memory| memory.curation_interval_turns)
+        // Cannot silently drop a configured interval: the config layer above
+        // rejects `0` outright, so every value reaching here is non-zero.
+        .and_then(std::num::NonZeroU32::new)
+    {
+        services_input = services_input.with_memory_curation_interval_turns(interval_turns);
+    }
 
     Ok(RuntimeServicesInput {
         services_input,
@@ -925,8 +942,7 @@ fn build_standalone_local_runtime_services_input(
     options: RuntimeInputOptions,
 ) -> anyhow::Result<RebornHostBindings> {
     let local_runtime_root = local_runtime_storage_root(config, profile);
-    let workspace_root = std::env::current_dir()
-        .with_context(|| format!("failed to resolve current directory for {profile} workspace"))?;
+    let workspace_root = local_runtime_workspace_root(profile)?;
     let mut services_input = local_runtime_build_input_with_options(
         composition_profile(profile),
         owner_id,
@@ -954,8 +970,7 @@ fn build_hosted_single_tenant_services_input(
     config: &RebornBootConfig,
     config_file: Option<&ironclaw_config::RebornConfigFile>,
 ) -> anyhow::Result<RebornHostBindings> {
-    let workspace_root = std::env::current_dir()
-        .context("failed to resolve current directory for hosted single-tenant workspace")?;
+    let workspace_root = local_runtime_workspace_root(profile)?;
     let runtime_policy = hosted_single_tenant_runtime_policy()
         .context("failed to resolve hosted single-tenant runtime policy")?;
     Ok(
@@ -1320,6 +1335,24 @@ fn confirmed_host_home_root(options: RuntimeInputOptions) -> anyhow::Result<Path
         .context("HOME or USERPROFILE must be set")
 }
 
+fn optional_path_env(name: &str) -> anyhow::Result<Option<PathBuf>> {
+    match std::env::var_os(name) {
+        None => Ok(None),
+        Some(value) if value.is_empty() => anyhow::bail!("{name} must not be empty when set"),
+        Some(value) => Ok(Some(PathBuf::from(value))),
+    }
+}
+
+fn local_runtime_workspace_root(profile: RebornProfile) -> anyhow::Result<PathBuf> {
+    optional_path_env("IRONCLAW_REBORN_WORKSPACE_ROOT")?
+        .map(Ok)
+        .unwrap_or_else(|| {
+            std::env::current_dir().with_context(|| {
+                format!("failed to resolve current directory for {profile} workspace")
+            })
+        })
+}
+
 pub(crate) fn local_runtime_storage_root(
     config: &RebornBootConfig,
     profile: RebornProfile,
@@ -1662,6 +1695,10 @@ fn runner_settings(
             runner.max_concurrent_conversation_runs,
             settings.max_concurrent_conversation_runs,
         );
+        settings.max_concurrent_unbound_runs = resolve_concurrency_cap(
+            runner.max_concurrent_unbound_runs,
+            settings.max_concurrent_unbound_runs,
+        );
     }
 
     // Layer 1: environment-variable overrides (highest precedence, applied
@@ -1683,6 +1720,10 @@ fn runner_settings(
     apply_cap_env_override(
         "IRONCLAW_REBORN_RUNNER_MAX_CONCURRENT_CONVERSATION_RUNS",
         &mut settings.max_concurrent_conversation_runs,
+    )?;
+    apply_cap_env_override(
+        "IRONCLAW_REBORN_RUNNER_MAX_CONCURRENT_UNBOUND_RUNS",
+        &mut settings.max_concurrent_unbound_runs,
     )?;
 
     // Validate the final, fully-merged worker count once (env override has the
@@ -1711,8 +1752,9 @@ mod tests {
         GoogleOAuthConfigState, GoogleOAuthEnvInputs, GoogleOAuthResolution, RuntimeInputCaller,
         RuntimeInputOptions, apply_credential_refresh_override, block_on_cli, build_runtime_input,
         build_runtime_input_with_options, initialize_local_runtime_storage_root,
-        no_assistant_text_message, protect_reborn_log_filter, resolve_google_oauth_config,
-        resolve_google_oauth_config_state, resolve_google_oauth_config_state_merged,
+        local_runtime_workspace_root, no_assistant_text_message, protect_reborn_log_filter,
+        resolve_google_oauth_config, resolve_google_oauth_config_state,
+        resolve_google_oauth_config_state_merged,
         resolve_google_oauth_config_state_with_store_loader, runner_settings,
         with_binary_host_extension_bindings_from_bundles,
     };
@@ -1884,12 +1926,13 @@ mod tests {
         let _lock = lock_runtime_env();
         let _env = clear_runner_env();
         let cfg = parse_runner_section(
-            "[runner]\nmax_concurrent_runs_per_user = 0\nmax_concurrent_trigger_runs = 0\nmax_concurrent_conversation_runs = 0\n",
+            "[runner]\nmax_concurrent_runs_per_user = 0\nmax_concurrent_trigger_runs = 0\nmax_concurrent_conversation_runs = 0\nmax_concurrent_unbound_runs = 0\n",
         );
         let settings = runner_settings(Some(&cfg)).expect("should succeed");
         assert!(settings.max_concurrent_runs_per_user.is_none());
         assert!(settings.max_concurrent_trigger_runs.is_none());
         assert!(settings.max_concurrent_conversation_runs.is_none());
+        assert!(settings.max_concurrent_unbound_runs.is_none());
     }
 
     #[test]
@@ -1897,7 +1940,7 @@ mod tests {
         let _lock = lock_runtime_env();
         let _env = clear_runner_env();
         let cfg = parse_runner_section(
-            "[runner]\nmax_concurrent_runs_per_user = 3\nmax_concurrent_trigger_runs = 5\nmax_concurrent_conversation_runs = 2\n",
+            "[runner]\nmax_concurrent_runs_per_user = 3\nmax_concurrent_trigger_runs = 5\nmax_concurrent_conversation_runs = 2\nmax_concurrent_unbound_runs = 7\n",
         );
         let settings = runner_settings(Some(&cfg)).expect("should succeed");
         assert_eq!(
@@ -1909,20 +1952,25 @@ mod tests {
             Some(5)
         );
         assert_eq!(
+            settings.max_concurrent_unbound_runs.map(|v| v.get()),
+            Some(7)
+        );
+        assert_eq!(
             settings.max_concurrent_conversation_runs.map(|v| v.get()),
             Some(2)
         );
     }
 
-    /// Clear all four runner env knobs so an ambient value in the dev/CI
+    /// Clear all five runner env knobs so an ambient value in the dev/CI
     /// environment cannot leak into a test asserting config-file/default
     /// behavior. Returns the guards; keep them alive for the test body.
-    fn clear_runner_env() -> [EnvGuard; 4] {
+    fn clear_runner_env() -> [EnvGuard; 5] {
         [
             EnvGuard::clear("IRONCLAW_REBORN_RUNNER_WORKER_COUNT"),
             EnvGuard::clear("IRONCLAW_REBORN_RUNNER_MAX_CONCURRENT_RUNS_PER_USER"),
             EnvGuard::clear("IRONCLAW_REBORN_RUNNER_MAX_CONCURRENT_TRIGGER_RUNS"),
             EnvGuard::clear("IRONCLAW_REBORN_RUNNER_MAX_CONCURRENT_CONVERSATION_RUNS"),
+            EnvGuard::clear("IRONCLAW_REBORN_RUNNER_MAX_CONCURRENT_UNBOUND_RUNS"),
         ]
     }
 
@@ -2305,6 +2353,29 @@ api_key_env = "NEARAI_API_KEY"
             err.to_string()
                 .contains("IRONCLAW_REBORN_RUNNER_MAX_CONCURRENT_RUNS_PER_USER"),
             "error should name the offending var: {err}"
+        );
+    }
+
+    #[test]
+    fn runner_env_unbound_runs_zero_means_unlimited_and_positive_overrides() {
+        // The unbound cap uses the same zero-sentinel contract as every
+        // runner cap: a positive env value binds it, `0` lifts it entirely
+        // (over the built-in default of 4).
+        let _lock = lock_runtime_env();
+        let _guards = clear_runner_env();
+        {
+            let _u = EnvGuard::set("IRONCLAW_REBORN_RUNNER_MAX_CONCURRENT_UNBOUND_RUNS", "9");
+            let settings = runner_settings(None).expect("should succeed");
+            assert_eq!(
+                settings.max_concurrent_unbound_runs.map(|v| v.get()),
+                Some(9)
+            );
+        }
+        let _u = EnvGuard::set("IRONCLAW_REBORN_RUNNER_MAX_CONCURRENT_UNBOUND_RUNS", "0");
+        let settings = runner_settings(None).expect("should succeed");
+        assert!(
+            settings.max_concurrent_unbound_runs.is_none(),
+            "zero must mean unlimited, overriding the default cap"
         );
     }
 
@@ -2883,6 +2954,53 @@ regex_activation_enabled = false
             error
                 .to_string()
                 .contains("failed to initialize Reborn runtime state")
+        );
+    }
+
+    #[test]
+    fn local_runtime_workspace_root_uses_explicit_env_override() {
+        // A reviewer noted IRONCLAW_REBORN_WORKSPACE_ROOT feeds two production
+        // builders with no test anywhere; this pins the override path.
+        let _lock = lock_runtime_env();
+        let explicit = std::path::PathBuf::from("/tmp/example-reborn-workspace-root");
+        let _workspace_root = EnvGuard::set(
+            "IRONCLAW_REBORN_WORKSPACE_ROOT",
+            explicit.to_str().expect("test path must be valid utf8"),
+        );
+
+        let root = local_runtime_workspace_root(ironclaw_config::RebornProfile::Standalone)
+            .expect("explicit workspace root must resolve");
+
+        assert_eq!(root, explicit);
+    }
+
+    #[test]
+    fn local_runtime_workspace_root_falls_back_to_current_dir_when_unset() {
+        let _lock = lock_runtime_env();
+        let _workspace_root = EnvGuard::clear("IRONCLAW_REBORN_WORKSPACE_ROOT");
+
+        let root = local_runtime_workspace_root(ironclaw_config::RebornProfile::Standalone)
+            .expect("unset workspace root must fall back to the current directory");
+
+        assert_eq!(
+            root,
+            std::env::current_dir().expect("current dir must be resolvable in test")
+        );
+    }
+
+    #[test]
+    fn local_runtime_workspace_root_rejects_explicitly_empty_value() {
+        let _lock = lock_runtime_env();
+        let _workspace_root = EnvGuard::set("IRONCLAW_REBORN_WORKSPACE_ROOT", "");
+
+        let error = local_runtime_workspace_root(ironclaw_config::RebornProfile::Standalone)
+            .expect_err(
+                "an explicitly empty workspace root must fail loudly, not silently fall back",
+            );
+
+        assert!(
+            error.to_string().contains("IRONCLAW_REBORN_WORKSPACE_ROOT"),
+            "unexpected error: {error}"
         );
     }
 

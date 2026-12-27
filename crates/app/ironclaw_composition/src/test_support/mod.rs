@@ -65,6 +65,16 @@
 //!     neutral manifest-backed session channel for composition tests that must
 //!     not link the concrete Web App package.
 
+/// Leave reply publication unstarted at build, so an integration harness
+/// whose runs execute on its own turn runtime can start the coordinator's
+/// one publication lane itself with the kernel handles those runs actually
+/// live in (`RebornHostBindings::start_reply_publication_at_build`).
+pub fn defer_reply_publication_for_test(input: &mut crate::RebornRuntimeInput) {
+    if let Some(services) = input.services.as_mut() {
+        services.start_reply_publication_at_build = false;
+    }
+}
+
 /// Build the production runtime and return the exact resource governor wired
 /// into its capability path.
 ///
@@ -82,6 +92,29 @@ pub async fn build_runtime_with_resource_governor_for_test(
     crate::RebornRuntimeError,
 > {
     crate::runtime::build_runtime_with_resource_governor(input).await
+}
+
+/// Test-support view of the production-composed background-delivery subsystem.
+/// The runtime owns these handles in production; this function only exposes
+/// them to caller-level composition tests without growing `RebornRuntime`'s
+/// test-only field or method surface.
+pub struct SubagentDeliveryTestParts {
+    pub turn_tree_store: std::sync::Arc<dyn ironclaw_turns::AgentTurnSpawnTreeRuntimePort>,
+    pub resolver: std::sync::Arc<
+        ironclaw_turn_runner::subagent::await_edge::resolver::AwaitEdgeResolver<
+            dyn ironclaw_threads::SessionThreadService,
+        >,
+    >,
+    pub store: std::sync::Arc<ironclaw_turn_runner::subagent::await_edge::store::AwaitEdgeStore>,
+    pub input_queue: std::sync::Arc<
+        ironclaw_loop_host::FilesystemHostInputQueue<ironclaw_filesystem::CompositeRootFilesystem>,
+    >,
+}
+
+pub async fn subagent_delivery_test_parts(
+    runtime: &crate::RebornRuntime,
+) -> SubagentDeliveryTestParts {
+    crate::runtime::subagent_delivery_test_support::parts(runtime).await
 }
 
 mod automation;

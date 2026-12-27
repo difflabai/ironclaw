@@ -1,4 +1,3 @@
-// @ts-nocheck
 import React from "react";
 import {
   channelConnectionContinuationMessage,
@@ -10,6 +9,9 @@ import {
   subscribeChannelConnected,
 } from "../../../lib/channel-connection-events";
 import {
+  OAUTH_FLOW_POLL_MS,
+  OAUTH_FLOW_STATUS_ERROR_KEYS,
+  OAUTH_FLOW_TIMEOUT_MS,
   completionMatchesFlow,
   failureMatchesFlow,
   openAuthPopup,
@@ -29,16 +31,21 @@ const DISMISSED_ONBOARDING_STORAGE_PREFIX =
   "ironclaw.chat.dismissedOnboarding.v1:";
 const DISMISSED_ONBOARDING_STORAGE_LIMIT = 100;
 
-// In-chat OAuth watcher bounds. Mirror the Extensions page watcher
-// (`OAUTH_SETUP_TIMEOUT_MS` / `OAUTH_SETUP_REFRESH_MS` in useExtensions.ts) so
-// an abandoned popup cannot leave the card polling the server forever.
-const CHAT_OAUTH_TIMEOUT_MS = 10 * 60 * 1000;
-const CHAT_OAUTH_POLL_MS = 2000;
-const CHAT_OAUTH_STATUS_ERROR_KEYS = Object.freeze({
-  failed: "extensions.oauthFailed",
-  canceled: "extensions.oauthCanceled",
-  expired: "extensions.oauthExpired",
-});
+type ChannelConnectionWaiter = {
+  channel: string;
+  threadId: string;
+  sourceMessageId?: string | null;
+};
+
+// The shared boundary module is typed by #8034. Keep this caller independently
+// checkable while preserving the complete waiter shape it already sends.
+function rememberConnectionWaiter(waiter: ChannelConnectionWaiter) {
+  rememberChannelConnectionWaiter(waiter);
+}
+
+function forgetConnectionWaiter(waiter: ChannelConnectionWaiter) {
+  forgetChannelConnectionWaiter(waiter);
+}
 
 function authPopupFailureMessage(reason, t) {
   return reason === "popup_blocked"
@@ -233,7 +240,7 @@ export function useChannelOnboarding(
 
   React.useEffect(() => {
     if (pendingOnboarding?.threadId && pendingOnboarding?.extensionName) {
-      rememberChannelConnectionWaiter({
+      rememberConnectionWaiter({
         channel: pendingOnboarding.extensionName,
         threadId: pendingOnboarding.threadId,
         sourceMessageId: pendingOnboarding.sourceMessageId || null,
@@ -253,7 +260,7 @@ export function useChannelOnboarding(
         dismissedOnboardingIdsRef.current.add(onboarding.sourceMessageId);
         persistDismissedOnboardingId(threadForResume, onboarding.sourceMessageId);
       }
-      forgetChannelConnectionWaiter({
+      forgetConnectionWaiter({
         channel: onboarding.extensionName,
         threadId: threadForResume,
         sourceMessageId: onboarding.sourceMessageId || null,
@@ -432,10 +439,10 @@ export function useChannelOnboarding(
         ? Promise.resolve(fetchOauthFlowStatus(pending.flowId, pending.invocationId))
         : Promise.resolve(null);
       flowStatus
-        .then((result) => {
+        .then<Awaited<ReturnType<typeof fetchExtensions>> | null | void>((result) => {
           if (!flowSnapshotIsCurrent(pending)) return null;
           if (result?.status === "completed") return finishCompletion(pending);
-          const statusErrorKey = CHAT_OAUTH_STATUS_ERROR_KEYS[result?.status];
+          const statusErrorKey = OAUTH_FLOW_STATUS_ERROR_KEYS[result?.status];
           if (statusErrorKey) {
             failOauthFlow(pending, t(statusErrorKey));
             return null;
@@ -467,14 +474,14 @@ export function useChannelOnboarding(
       if (
         !pending.completing &&
         pending.startedAt &&
-        Date.now() - pending.startedAt > CHAT_OAUTH_TIMEOUT_MS
+        Date.now() - pending.startedAt > OAUTH_FLOW_TIMEOUT_MS
       ) {
         failOauthFlow(pending, t("extensions.oauthTimedOut"));
         return;
       }
       handleCompletion(readLatestProductAuthOAuthCompletion(browserWindow));
       pollServerState();
-    }, CHAT_OAUTH_POLL_MS);
+    }, OAUTH_FLOW_POLL_MS);
     return () => {
       browserWindow.clearInterval(timer);
       unsubscribe();
@@ -594,7 +601,7 @@ export function useChannelOnboarding(
         dismissedOnboardingIdsRef.current.add(onboarding.sourceMessageId);
         persistDismissedOnboardingId(threadForDismiss, onboarding.sourceMessageId);
       }
-      forgetChannelConnectionWaiter({
+      forgetConnectionWaiter({
         channel: onboarding.extensionName,
         threadId: threadForDismiss,
         sourceMessageId: onboarding.sourceMessageId || null,

@@ -112,7 +112,6 @@ impl TurnCoordinator for CapturingTurnCoordinator {
             resolved_run_profile_version: RunProfileVersion::new(1),
             event_cursor: EventCursor::default(),
             accepted_message_ref: request.accepted_message_ref.clone(),
-            reply_target_binding_ref: request.reply_target_binding_ref.clone(),
         };
         *self
             .last_submit
@@ -301,7 +300,6 @@ impl TurnCoordinator for ScriptedTurnCoordinator {
                     resolved_run_profile_version: RunProfileVersion::new(1),
                     event_cursor: EventCursor::default(),
                     accepted_message_ref: request.accepted_message_ref.clone(),
-                    reply_target_binding_ref: request.reply_target_binding_ref.clone(),
                 })
             })
     }
@@ -335,10 +333,9 @@ impl TurnCoordinator for ScriptedTurnCoordinator {
             run_id: request.run_id,
             status: TurnStatus::Running,
             accepted_message_ref: AcceptedMessageRef::new("msg:scripted").expect("valid"),
-            source_binding_ref: SourceBindingRef::new("src:scripted").expect("valid"),
-            reply_target_binding_ref: ReplyTargetBindingRef::new("reply:scripted").expect("valid"),
             resolved_run_profile_id: RunProfileId::default_profile(),
             resolved_run_profile_version: RunProfileVersion::new(1),
+            output_contract: ironclaw_host_api::output::OutputContract::AssistantMessage,
             allow_steering: true,
             resolved_model_route: None,
             received_at: Utc::now(),
@@ -351,6 +348,7 @@ impl TurnCoordinator for ScriptedTurnCoordinator {
             product_context: None,
             resume_disposition: None,
             model_usage: None,
+            execution_outcome: None,
         })
     }
 }
@@ -945,6 +943,7 @@ async fn user_message_no_profile_uses_product_live_runtime_and_persists_reply() 
         model_budget_accountant: Some(Arc::new(NoOpBudgetAccountant)),
         safety_context: Some(test_safety_context()),
         hook_dispatcher_builder_factory: None,
+        after_turn_hook_wiring: None,
         communication_context_provider: None,
         hook_security_audit_sink: None,
         turn_event_sink: None,
@@ -1118,6 +1117,7 @@ async fn user_message_no_profile_can_cancel_product_live_run_from_product_path()
         model_budget_accountant: Some(Arc::new(NoOpBudgetAccountant)),
         safety_context: Some(test_safety_context()),
         hook_dispatcher_builder_factory: None,
+        after_turn_hook_wiring: None,
         communication_context_provider: None,
         hook_security_audit_sink: None,
         turn_event_sink: None,
@@ -1306,6 +1306,7 @@ async fn product_live_runtime_rejects_unretained_cancellation_factory() {
         model_budget_accountant: Some(Arc::new(NoOpBudgetAccountant)),
         safety_context: Some(test_safety_context()),
         hook_dispatcher_builder_factory: None,
+        after_turn_hook_wiring: None,
         communication_context_provider: None,
         hook_security_audit_sink: None,
         turn_event_sink: None,
@@ -1558,6 +1559,7 @@ async fn ack_consumed_is_non_fatal_when_queued_status_flip_fails() {
             input: LoopInput::Steering {
                 message_ref: ironclaw_turns::LoopMessageRef::new("msg:ghost").unwrap(),
             },
+            ack_effect: None,
         })
         .await
         .expect("enqueue");
@@ -1608,6 +1610,7 @@ async fn ack_rejects_unknown_token_instead_of_poisoning_state() {
             input: LoopInput::Steering {
                 message_ref: ironclaw_turns::LoopMessageRef::new("msg:live").unwrap(),
             },
+            ack_effect: None,
         })
         .await
         .expect("enqueue");
@@ -2103,10 +2106,6 @@ async fn reply_target_binding_ref_has_single_reply_prefix() {
         .expect("captured submit lock poisoned")
         .clone()
         .expect("submit request captured");
-    let reply_ref = request.reply_target_binding_ref.as_str();
-    assert!(reply_ref.starts_with("reply:"));
-    assert!(!reply_ref.starts_with("reply:reply:"));
-    assert_eq!(reply_ref.matches("reply:").count(), 1);
     assert_eq!(
         request.product_context.as_ref().map(|c| c.origin),
         Some(TurnOriginKind::Inbound),
@@ -2629,19 +2628,6 @@ mod session_lane {
             "action-1",
             "session submissions keep the raw client action id as the idempotency key"
         );
-        assert!(
-            request.source_binding_ref.as_str().starts_with("webui-src"),
-            "session source ref keeps the webui prefix, got {}",
-            request.source_binding_ref.as_str()
-        );
-        assert!(
-            request
-                .reply_target_binding_ref
-                .as_str()
-                .starts_with("webui-reply"),
-            "session reply ref keeps the webui prefix, got {}",
-            request.reply_target_binding_ref.as_str()
-        );
         let product_context = request.product_context.expect("product context");
         assert_eq!(
             product_context.origin,
@@ -3032,7 +3018,6 @@ mod session_lane {
                 resolved_run_profile_version: RunProfileVersion::new(1),
                 event_cursor: EventCursor::default(),
                 accepted_message_ref: request.accepted_message_ref.clone(),
-                reply_target_binding_ref: request.reply_target_binding_ref.clone(),
             })
         }
 

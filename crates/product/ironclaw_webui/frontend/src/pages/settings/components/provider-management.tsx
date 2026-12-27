@@ -2,6 +2,7 @@ import { Button } from "../../../design-system/button";
 import { Card } from "../../../design-system/card";
 import { ConfirmDialog } from "../../../design-system/confirm-dialog";
 import { Icon } from "../../../design-system/icons";
+import { InlineNotice } from "../../../design-system/inline-notice";
 import { useT } from "../../../lib/i18n";
 import { SettingsSearchEmpty } from "./settings-search-empty";
 import { ProviderCard } from "./provider-card";
@@ -10,6 +11,7 @@ import { ProviderLoginStatus } from "./provider-login-status";
 import { useProviderManagementActions } from "../hooks/useProviderManagementActions";
 import { useProviderLogin } from "../hooks/useProviderLogin";
 import { groupProvidersByStatus } from "../lib/llm-providers";
+import { modelEntryFor, normalizeModelCatalog } from "../lib/model-capabilities";
 
 const GROUP_ORDER = [
   { key: "active", labelKey: "llm.groupActive", dotClass: "bg-[var(--v2-positive-text)]" },
@@ -35,6 +37,16 @@ export function ProviderManagement({ settings, gatewayStatus, searchQuery = "" }
   const t = useT();
   const actions = useProviderManagementActions({ settings, gatewayStatus, searchQuery, t });
   const state = actions.providerState;
+  const policyCatalog = normalizeModelCatalog({
+    models:
+      state.userModelPolicy?.provider_id === state.activeProviderId
+        ? state.userModelPolicy.allowed_models
+        : [],
+    model_entries:
+      state.userModelPolicy?.provider_id === state.activeProviderId
+        ? state.userModelPolicy.model_entries
+        : [],
+  });
   // NEAR AI / Codex authenticate via login flows; on success the snapshot
   // refresh re-renders the now-active card in place (no navigation here).
   const login = useProviderLogin();
@@ -67,17 +79,13 @@ export function ProviderManagement({ settings, gatewayStatus, searchQuery = "" }
 
       {actions.message &&
       (
-        <div
-          className={[
-            "mb-4 rounded-md border px-3 py-2 text-sm",
-            actions.message.tone === "error"
-              ? "border-red-400/30 bg-red-500/10 text-red-200"
-              : "border-mint/30 bg-mint/10 text-mint",
-          ].join(" ")}
-          role="status"
+        <InlineNotice
+          className="mb-4"
+          tone={actions.message.tone === "error" ? "danger" : "success"}
+          role={actions.message.tone === "error" ? "alert" : "status"}
         >
           {actions.message.text}
-        </div>
+        </InlineNotice>
       )}
 
       <ProviderLoginStatus login={login} />
@@ -85,7 +93,11 @@ export function ProviderManagement({ settings, gatewayStatus, searchQuery = "" }
       {state.isLoading
         ? (<div className="text-sm text-[var(--v2-text-muted)]">{t("common.loading")}</div>)
         : state.error
-        ? (<div className="text-sm text-red-200">{t("error.loadFailed", { what: t("llm.providers"), message: state.error.message })}</div>)
+        ? (
+          <InlineNotice tone="danger" role="alert">
+            {t("error.loadFailed", { what: t("llm.providers"), message: state.error.message })}
+          </InlineNotice>
+        )
         : (
             <div className="space-y-1">
               {GROUP_ORDER.flatMap((group) => {
@@ -121,6 +133,14 @@ export function ProviderManagement({ settings, gatewayStatus, searchQuery = "" }
                             onNearaiWallet={login.startNearaiWallet}
                             onCodexLogin={login.startCodex}
                             loginBusy={loginBusy}
+                            modelEntry={
+                              provider.id === state.activeProviderId
+                                ? modelEntryFor(
+                                    policyCatalog.modelEntries,
+                                    state.selectedModel || provider.default_model
+                                  )
+                                : null
+                            }
                           />
                         )
                       )}

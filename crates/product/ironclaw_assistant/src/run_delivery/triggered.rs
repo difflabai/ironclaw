@@ -1,3 +1,4 @@
+// arch-exempt: large_file, triggered watcher remains in the owning run_delivery split, plan #6175
 //! The background-run notifier: watches a trigger-submitted run and tells the
 //! creator's **notification channels** when it needs them — an approval gate,
 //! an expired credential, or a failure — through the [`DeliveryCoordinator`].
@@ -13,8 +14,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use ironclaw_extension_contracts::channel_adapter::OutboundPart;
+use ironclaw_host_api::execution_policy::ResultDeliveryPolicy;
 use ironclaw_host_api::failure::summary::reborn_failure_summary_for_category;
 use ironclaw_host_api::ids::{AgentId, TenantId, UserId};
+use ironclaw_notifications::NotificationKind;
 use ironclaw_outbound::{
     CommunicationDeliveryIntent, CommunicationDeliveryResolutionRequest, CommunicationModality,
     OutboundError, OutboundPolicyService, PrepareCommunicationDeliveryRequest, ProjectionUpdateRef,
@@ -25,8 +28,8 @@ use ironclaw_outbound::{
 };
 use ironclaw_threads::ThreadScope;
 use ironclaw_turns::{
-    GetRunStateRequest, ReplyTargetBindingRef, TurnActor, TurnCoordinator, TurnRunId, TurnRunState,
-    TurnScope, TurnStatus,
+    GetRunStateRequest, ReplyTargetBindingRef, TurnActor, TurnCoordinator, TurnExecutionOutcome,
+    TurnRunId, TurnRunState, TurnScope, TurnStatus,
 };
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -36,8 +39,8 @@ use super::prompts;
 use super::{
     BlockedActionableMarker, DeliveredChannelMessage, RunDeliveryError, RunDeliveryServices,
     RunDeliverySettings, blocked_actionable_marker, cancel_auth_blocked_run,
-    gate_routes::record_gate_route_if_needed, triggered_run_delivery_settings,
-    wait_for_actionable_state,
+    gate_routes::record_gate_route_if_needed, inbox_gate_observer::spawn_inbox_gate_observer,
+    triggered_run_delivery_settings, wait_for_actionable_state,
 };
 use crate::delivery_coordinator::{
     CoordinatedDeliveryError, CoordinatedDeliveryOutcome, CoordinatedDeliveryRequest,
@@ -498,20 +501,9 @@ struct PreSubmitFailureDeliveryContext<'a> {
     text: &'a str,
 }
 
-/// Inner watcher coroutine for a single background run.
-///
-/// ## Invariant: a parked-awaiting-user run is terminal-for-delivery
-///
-/// After the actionable gate/auth prompt for a blocked run has been
-/// delivered, the run typically *stays* blocked until the user acts — the
-/// common case, not a failure. If the re-wait hits the `max_wait` backstop,
-/// the run is parked awaiting the user: that is a successful,
-/// terminal-for-delivery outcome (`Delivered`) — never record `Failed` for
-/// it. The backstop is the failure signal ONLY for runs that never reached
-/// an actionable state at all, distinguished by `delivered_blocked_marker`.
-/// For those runs the backstop now delivers a terminal timeout notice and
-/// records the delivery outcome; `Failed` is reserved for notice delivery
-/// failure.
+/// Watch a background run until external delivery settles. A parked gate is
+/// terminal for channel delivery, but its Inbox lifecycle continues through a
+/// separately bounded observer that owns no delivery permit.
 async fn notify_background_run(
     services: &RunDeliveryServices,
     settings: &RunDeliverySettings,
@@ -526,6 +518,7 @@ async fn notify_background_run(
         creator_user_id,
         project_scoped: _,
         prompt,
+        result_delivery,
     } = request;
     let actor = TurnActor::new(creator_user_id.clone());
     // Canonical project-filesystem authority scope for workspace-reference
@@ -559,10 +552,12 @@ async fn notify_background_run(
     .await
     {
         Ok(resolved) => resolved,
-        Err(_error) => {
-            let outcome = TriggeredRunDeliveryOutcomeKind::Failed;
-            record_triggered_run_outcome(delivery_store, run_id, outcome).await;
-            return outcome;
+        Err(error) => {
+            tracing::warn!(target: TRACE_TARGET, %run_id, %error, "notification target lookup failed; continuing with the WebUI Inbox");
+            ResolvedNotificationTargets {
+                targets: Vec::new(),
+                lookup_failed: true,
+            }
         }
     };
     let ResolvedNotificationTargets {
@@ -570,38 +565,29 @@ async fn notify_background_run(
         lookup_failed,
     } = resolved;
 
-    // With no notification channels configured the notifier has nothing to do
-    // for ANY arm: it must not deliver, and it must not touch the run either.
-    // The web app is the whole surface — the automations hold badge and the
-    // in-app gate UI (spec §7) — including for a manual-token auth gate, which
-    // the user CAN complete there. Short-circuiting here also keeps a fire from
-    // holding a watcher open for the full `max_wait` with nothing to say.
-    if targets.is_empty() {
-        // An outage that ate every channel is NOT the same durable fact as a
-        // user who configured none. Recording it as `NoDefaultConfigured`
-        // would report a backend failure as the benign web-app-only state —
-        // exactly the conflation the preference-read arm above avoids.
-        if lookup_failed {
-            tracing::warn!(
-                target: TRACE_TARGET,
-                %run_id,
-                "background run resolved no notification channels because every catalog lookup failed"
-            );
-            let outcome = TriggeredRunDeliveryOutcomeKind::Failed;
-            record_triggered_run_outcome(delivery_store, run_id, outcome).await;
-            return outcome;
-        }
+    // The product Inbox is a first-class destination, so a run with no
+    // external channels must still be observed long enough to publish an
+    // actionable state. Keep a catalog outage distinguishable from an
+    // intentional WebUI-only configuration.
+    let web_inbox_only = targets.is_empty() && !lookup_failed;
+    let lookup_failed_without_targets = targets.is_empty() && lookup_failed;
+    if web_inbox_only {
         tracing::debug!(
             target: TRACE_TARGET,
             %run_id,
-            "background run has no notification channels; notifications stay in the web app"
+            "background run has no notification channels; notifications stay in the WebUI Inbox"
         );
-        let outcome = TriggeredRunDeliveryOutcomeKind::NoDefaultConfigured;
-        record_triggered_run_outcome(delivery_store, run_id, outcome).await;
-        return outcome;
+    } else if lookup_failed_without_targets {
+        tracing::warn!(
+            target: TRACE_TARGET,
+            %run_id,
+            "background run resolved no notification channels because every catalog lookup failed"
+        );
     }
 
-    let mut delivered_blocked_marker: Option<BlockedActionableMarker> = None;
+    let mut observed_blocked_marker: Option<BlockedActionableMarker> = None;
+    let mut external_delivery_succeeded = false;
+    let mut external_delivery_unconfirmed = false;
     // (extension that carried it, message) — the notification set spans
     // extensions, so retraction is per-message.
     let mut messages_to_delete_after_final: Vec<(String, DeliveredChannelMessage)> = Vec::new();
@@ -633,23 +619,42 @@ async fn notify_background_run(
             &scope,
             run_id,
             settings,
-            delivered_blocked_marker.as_ref(),
+            observed_blocked_marker.as_ref(),
         )
         .await
         {
             Ok(state) => state,
-            Err(RunDeliveryError::RunWaitTimedOut { .. }) if delivered_blocked_marker.is_some() => {
-                // Parked awaiting the user after its prompt went out — a
-                // successful, terminal-for-delivery outcome. The prompt must
-                // stay actionable, so stale-prompt cleanup deliberately does
-                // NOT run here.
+            Err(RunDeliveryError::RunWaitTimedOut { .. }) if observed_blocked_marker.is_some() => {
+                // Parked after a blocked state was surfaced. Preserve any
+                // actionable prompt, but only claim external delivery when a
+                // channel adapter actually succeeded.
                 tracing::debug!(
                     target: TRACE_TARGET,
                     %run_id,
-                    "background run parked awaiting user after notifying; recording Delivered"
+                    "background run parked after surfacing a blocked state; settling delivery outcome"
                 );
-                let outcome = TriggeredRunDeliveryOutcomeKind::Delivered;
+                let outcome = if lookup_failed_without_targets {
+                    TriggeredRunDeliveryOutcomeKind::Failed
+                } else if web_inbox_only {
+                    TriggeredRunDeliveryOutcomeKind::NoDefaultConfigured
+                } else if external_delivery_succeeded {
+                    TriggeredRunDeliveryOutcomeKind::Delivered
+                } else if external_delivery_unconfirmed {
+                    TriggeredRunDeliveryOutcomeKind::Unconfirmed
+                } else {
+                    TriggeredRunDeliveryOutcomeKind::Skipped
+                };
                 record_triggered_run_outcome(delivery_store, run_id, outcome).await;
+                if let Some(marker) = observed_blocked_marker.clone() {
+                    spawn_inbox_gate_observer(
+                        services,
+                        *settings,
+                        scope.clone(),
+                        creator_user_id.clone(),
+                        run_id,
+                        marker,
+                    );
+                }
                 return outcome;
             }
             Err(RunDeliveryError::RunWaitTimedOut { .. }) => {
@@ -723,7 +728,13 @@ async fn notify_background_run(
                                 let fan =
                                     fan_out_plan(services, &notification_context, &plan, &targets)
                                         .await;
-                                let outcome = delivery_outcome_for_fan(&fan);
+                                let outcome = if web_inbox_only {
+                                    TriggeredRunDeliveryOutcomeKind::NoDefaultConfigured
+                                } else if lookup_failed_without_targets {
+                                    TriggeredRunDeliveryOutcomeKind::Failed
+                                } else {
+                                    delivery_outcome_for_fan(&fan)
+                                };
                                 record_triggered_run_outcome(delivery_store, run_id, outcome).await;
                                 return outcome;
                             }
@@ -744,7 +755,9 @@ async fn notify_background_run(
                     notifications: vec![TriggeredNotification {
                         event_kind: RunNotificationEventKind::RunBlocked,
                         intent: DeliveryIntent::BackgroundRunNotice,
-                        notice_discriminator: Some("timeout".to_string()),
+                        notice_discriminator: Some(
+                            crate::run_delivery::TIMEOUT_LIFECYCLE_REF.to_string(),
+                        ),
                         text: format!(
                             "{}{}",
                             prompts::DELIVERY_TIMEOUT_MESSAGE,
@@ -756,9 +769,24 @@ async fn notify_background_run(
                     gate_ref_for_routing: None,
                     keeps_run_parked: false,
                 };
+                services
+                    .publish_inbox_notification(
+                        &creator_user_id,
+                        &scope,
+                        run_id,
+                        NotificationKind::RunBlocked,
+                        Some(crate::run_delivery::TIMEOUT_LIFECYCLE_REF),
+                    )
+                    .await;
                 let fan =
                     fan_out_plan(services, &notification_context, &timeout_plan, &targets).await;
-                let outcome = delivery_outcome_for_fan(&fan);
+                let outcome = if web_inbox_only {
+                    TriggeredRunDeliveryOutcomeKind::NoDefaultConfigured
+                } else if lookup_failed_without_targets {
+                    TriggeredRunDeliveryOutcomeKind::Failed
+                } else {
+                    delivery_outcome_for_fan(&fan)
+                };
                 record_triggered_run_outcome(delivery_store, run_id, outcome).await;
                 return outcome;
             }
@@ -769,13 +797,81 @@ async fn notify_background_run(
                     error = %err,
                     "background run wait failed"
                 );
-                let outcome = TriggeredRunDeliveryOutcomeKind::Failed;
+                // A WebUI-only fire attempted no external delivery, so a failed
+                // observation is not a delivery failure. Reporting `Failed`
+                // here would record a channel outage that never happened —
+                // the same conflation the lookup arm keeps distinct.
+                let outcome = if web_inbox_only {
+                    TriggeredRunDeliveryOutcomeKind::NoDefaultConfigured
+                } else {
+                    TriggeredRunDeliveryOutcomeKind::Failed
+                };
                 record_triggered_run_outcome(delivery_store, run_id, outcome).await;
                 return outcome;
             }
         };
 
         let trigger_label = prompts::triggered_label_from_prompt(&prompt);
+        if let Some(previous) = observed_blocked_marker.as_ref()
+            && blocked_actionable_marker(&state).as_ref() != Some(previous)
+            && let Some(kind) = super::blocked_status_notification_kind(previous.status)
+        {
+            services
+                .resolve_inbox_notification(
+                    &creator_user_id,
+                    &scope,
+                    run_id,
+                    kind,
+                    previous.gate_ref.as_deref(),
+                )
+                .await;
+        }
+        if let Some((kind, gate_ref)) = super::blocked_status_notification(&state) {
+            services
+                .publish_inbox_notification(&creator_user_id, &scope, run_id, kind, Some(gate_ref))
+                .await;
+        }
+        if result_delivery == ResultDeliveryPolicy::SuppressWhenNothingToReport
+            && state.status == TurnStatus::Completed
+            && state.execution_outcome == Some(TurnExecutionOutcome::NothingToReport)
+        {
+            retract_stale_prompts(
+                services,
+                &scope,
+                run_id,
+                &mut messages_to_delete_after_final,
+            )
+            .await;
+            let outcome = TriggeredRunDeliveryOutcomeKind::Suppressed;
+            record_triggered_run_outcome(delivery_store, run_id, outcome).await;
+            return outcome;
+        }
+        if state.status == TurnStatus::BlockedResource
+            && let Some(marker) = blocked_actionable_marker(&state)
+        {
+            // Resource/policy details stay on the durable WebUI surface, but
+            // the full watcher must remain alive. It owns any auth-prompt
+            // cleanup already queued and must still fan a later approval/auth
+            // gate out to the configured notification channels.
+            observed_blocked_marker = Some(marker);
+            continue;
+        }
+        if targets.is_empty() {
+            if let Some(marker) = blocked_actionable_marker(&state) {
+                // The Inbox is itself a destination. Keep observing a WebUI-only
+                // gate so the stable item can be resolved when that gate is
+                // cleared or replaced, without attempting external delivery.
+                observed_blocked_marker = Some(marker);
+                continue;
+            }
+            let outcome = if lookup_failed_without_targets {
+                TriggeredRunDeliveryOutcomeKind::Failed
+            } else {
+                TriggeredRunDeliveryOutcomeKind::NoDefaultConfigured
+            };
+            record_triggered_run_outcome(delivery_store, run_id, outcome).await;
+            return outcome;
+        }
         let plan = match notification_plan_for_state(
             services,
             &scope,
@@ -797,7 +893,13 @@ async fn notify_background_run(
                     &mut messages_to_delete_after_final,
                 )
                 .await;
-                let outcome = TriggeredRunDeliveryOutcomeKind::Skipped;
+                let outcome = if external_delivery_succeeded {
+                    TriggeredRunDeliveryOutcomeKind::Delivered
+                } else if external_delivery_unconfirmed {
+                    TriggeredRunDeliveryOutcomeKind::Unconfirmed
+                } else {
+                    TriggeredRunDeliveryOutcomeKind::Skipped
+                };
                 record_triggered_run_outcome(delivery_store, run_id, outcome).await;
                 return outcome;
             }
@@ -808,6 +910,22 @@ async fn notify_background_run(
                     error = %err,
                     "background run notification build failed"
                 );
+                if state.status == TurnStatus::BlockedAuth
+                    && let Some(marker) = blocked_actionable_marker(&state)
+                {
+                    // The Inbox publication happened before optional prompt
+                    // enrichment. Keep its lifecycle aligned after external
+                    // auth rendering fails, without retaining this delivery
+                    // permit or retrying the broken channel surface.
+                    spawn_inbox_gate_observer(
+                        services,
+                        *settings,
+                        scope.clone(),
+                        creator_user_id.clone(),
+                        run_id,
+                        marker,
+                    );
+                }
                 let outcome = TriggeredRunDeliveryOutcomeKind::Failed;
                 record_triggered_run_outcome(delivery_store, run_id, outcome).await;
                 return outcome;
@@ -820,10 +938,13 @@ async fn notify_background_run(
         messages_to_delete_after_final.extend(fan.messages_to_retract_after_final);
         let PlanFanOut {
             any_delivered,
+            any_unconfirmed,
             any_denied,
             delivered_for_gate_route,
             ..
         } = fan;
+        external_delivery_succeeded |= any_delivered;
+        external_delivery_unconfirmed |= any_unconfirmed;
 
         // Every conversation the prompt landed in becomes a reply route for
         // this gate, so a bare `approve` from ANY notification channel
@@ -844,20 +965,32 @@ async fn notify_background_run(
             .await;
         }
 
-        if !any_delivered {
+        if !any_delivered && !any_unconfirmed {
             let outcome = if any_denied {
                 TriggeredRunDeliveryOutcomeKind::Denied
             } else {
                 TriggeredRunDeliveryOutcomeKind::Failed
             };
             record_triggered_run_outcome(delivery_store, run_id, outcome).await;
+            if plan.keeps_run_parked
+                && let Some(marker) = next_blocked_marker
+            {
+                spawn_inbox_gate_observer(
+                    services,
+                    *settings,
+                    scope.clone(),
+                    creator_user_id.clone(),
+                    run_id,
+                    marker,
+                );
+            }
             return outcome;
         }
 
         if plan.keeps_run_parked
             && let Some(marker) = next_blocked_marker
         {
-            delivered_blocked_marker = Some(marker);
+            observed_blocked_marker = Some(marker);
             continue;
         }
 
@@ -869,7 +1002,11 @@ async fn notify_background_run(
             &mut messages_to_delete_after_final,
         )
         .await;
-        let outcome = TriggeredRunDeliveryOutcomeKind::Delivered;
+        let outcome = if external_delivery_succeeded {
+            TriggeredRunDeliveryOutcomeKind::Delivered
+        } else {
+            TriggeredRunDeliveryOutcomeKind::Unconfirmed
+        };
         record_triggered_run_outcome(delivery_store, run_id, outcome).await;
         return outcome;
     }
@@ -1168,12 +1305,10 @@ async fn deliver_pre_submit_failure_to_target(
         .deliver(
             &outbound_policy,
             context.target_resolver,
-            context.services.project_filesystem.as_ref(),
             CoordinatedDeliveryRequest {
                 intent: DeliveryIntent::BackgroundRunNotice,
                 delivery,
                 parts: vec![OutboundPart::Text(context.text.to_string())],
-                attachments: Vec::new(),
                 thread_anchor: None,
                 require_direct_message_target: false,
                 extension_id: &target.extension_id,
@@ -1192,8 +1327,12 @@ async fn deliver_pre_submit_failure_to_target(
 
 /// The aggregate of fanning one plan out to every matching target.
 struct PlanFanOut {
-    /// At least one channel accepted a delivery.
+    /// At least one channel accepted and durably confirmed a delivery.
     any_delivered: bool,
+    /// At least one channel provider accepted a delivery whose durable
+    /// terminal confirmation failed. This suppresses duplicate egress while
+    /// remaining distinct from confirmed delivery.
+    any_unconfirmed: bool,
     /// A permanent `Denied` from ANY channel — it must survive later
     /// transient failures: only the recorded outcome distinguishes "denied"
     /// from "failed", and last-writer-wins would lose the permanent signal.
@@ -1215,6 +1354,7 @@ async fn fan_out_plan(
 ) -> PlanFanOut {
     let mut out = PlanFanOut {
         any_delivered: false,
+        any_unconfirmed: false,
         any_denied: false,
         delivered_for_gate_route: Vec::new(),
         messages_to_retract_after_final: Vec::new(),
@@ -1232,16 +1372,17 @@ async fn fan_out_plan(
             )
             .await
             {
-                Ok(delivered) => {
+                Ok(super::notifications::NotificationDeliveryOutcome::Delivered(delivered)) => {
                     out.any_delivered = true;
-                    if notification.event_kind == RunNotificationEventKind::AuthRequired {
-                        out.messages_to_retract_after_final.extend(
-                            delivered
-                                .iter()
-                                .map(|message| (target.extension_id.clone(), message.clone())),
-                        );
-                    }
-                    out.delivered_for_gate_route.extend(delivered);
+                    retain_delivered_messages(&mut out, notification, target, delivered);
+                }
+                Ok(super::notifications::NotificationDeliveryOutcome::Unconfirmed(delivered)) => {
+                    out.any_unconfirmed = true;
+                    retain_delivered_messages(&mut out, notification, target, delivered);
+                }
+                Ok(super::notifications::NotificationDeliveryOutcome::NoDelivery) => {}
+                Ok(super::notifications::NotificationDeliveryOutcome::Rejected) => {
+                    out.any_denied = true;
                 }
                 Err(failure) => {
                     tracing::warn!(
@@ -1257,15 +1398,47 @@ async fn fan_out_plan(
             }
         }
     }
+    if !targets.is_empty() && !out.any_delivered && !out.any_unconfirmed {
+        services
+            .publish_inbox_notification(
+                &notification_context.actor.user_id,
+                notification_context.scope,
+                notification_context.run_id,
+                NotificationKind::DeliveryFailed,
+                Some("external-delivery"),
+            )
+            .await;
+    }
     out
 }
 
+/// Provider-accepted messages remain routable and retractable even when the
+/// coordinator could not persist its terminal delivery confirmation.
+fn retain_delivered_messages(
+    out: &mut PlanFanOut,
+    notification: &TriggeredNotification,
+    target: &NotificationTarget,
+    delivered: Vec<DeliveredChannelMessage>,
+) {
+    if notification.event_kind == RunNotificationEventKind::AuthRequired {
+        out.messages_to_retract_after_final.extend(
+            delivered
+                .iter()
+                .map(|message| (target.extension_id.clone(), message.clone())),
+        );
+    }
+    out.delivered_for_gate_route.extend(delivered);
+}
+
 /// Reduce a plan fan-out to the recorded outcome kind. Nothing delivered is
-/// `Failed` (or `Denied` when any channel denied); anything delivered is
-/// `Delivered` — a delivered notice is the creator-visible terminal signal.
+/// `Failed` (or `Denied` when any channel denied). Provider acceptance whose
+/// durable confirmation failed remains `Unconfirmed` and is never promoted
+/// to `Delivered`.
 fn delivery_outcome_for_fan(fan: &PlanFanOut) -> TriggeredRunDeliveryOutcomeKind {
     if fan.any_delivered {
         TriggeredRunDeliveryOutcomeKind::Delivered
+    } else if fan.any_unconfirmed {
+        TriggeredRunDeliveryOutcomeKind::Unconfirmed
     } else if fan.any_denied {
         TriggeredRunDeliveryOutcomeKind::Denied
     } else {
@@ -1280,7 +1453,7 @@ async fn deliver_notification_to_target(
     context: &TriggeredNotificationContext<'_>,
     notification: &TriggeredNotification,
     target: &NotificationTarget,
-) -> Result<Vec<DeliveredChannelMessage>, TriggeredNotificationFailure> {
+) -> Result<super::notifications::NotificationDeliveryOutcome, TriggeredNotificationFailure> {
     // One caller of the generic §7a facade among any number: the routine
     // driver decides WHEN and WHAT; the facade + adapter own HOW.
     let facade_context = super::notifications::ChannelNotificationContext {
@@ -1303,7 +1476,7 @@ async fn deliver_notification_to_target(
         extension_id: target.extension_id.clone(),
         direct_message: target.direct_message,
     };
-    super::notifications::notify(
+    super::notifications::notify_with_outcome(
         services,
         &facade_context,
         &facade_notification,

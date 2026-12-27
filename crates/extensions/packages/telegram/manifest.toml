@@ -360,19 +360,21 @@ transport = "message"
 
 [channel.connection]
 provider = "telegram"
-strategy = "device_link"
-instructions = "Link your Telegram account from this extension's configuration. Once linked, message the workspace bot from the same Telegram account to start chatting."
+strategy = "web_generated_code"
+instructions = "Open the workspace bot and send the generated code. This pairs your Telegram identity with the bot only; it does not link your personal account or enable personal-account tools."
 input_placeholder = ""
-submit_label = "Link Telegram"
-error_message = "Telegram linking failed. Open the extension configuration and try again."
-connection_success_message = "Telegram is installed as an inbound entrypoint and a personal messaging integration. Link the user's Telegram account from the extension card; that single verified device link lets the same account talk to the workspace bot and enables personal Telegram tools. Bot replies still come from the workspace bot, while personal messaging actions use the linked account."
+submit_label = "Connect workspace bot"
+error_message = "Telegram workspace-bot pairing failed. Generate a new code and try again."
+connection_success_message = "The workspace bot is connected. You can chat with IronClaw through the bot without linking your personal Telegram account. Personal-account tools remain unavailable until you separately link your account as a device."
+deep_link_template = "https://t.me/{bot_username}?start={code}"
+inbound_code_prefixes = ["/start"]
 
 [channel.connection.notices]
-connect_required = "👋 Link this Telegram account from the Telegram extension in IronClaw, then message me here again."
-paired = "✅ Telegram is linked. You can talk to IronClaw right here."
-already_paired_same_user = "✅ This Telegram account is already linked to you. You can talk to IronClaw right here."
-already_bound_to_other_user = "This Telegram account is already linked to another IronClaw user."
-expired_or_unknown = "This Telegram account is not linked. Open the Telegram extension in IronClaw and link it, then try again."
+connect_required = "👋 Connect this Telegram account to the workspace bot from the Telegram extension in IronClaw, then message me again."
+paired = "✅ Workspace bot connected. You can talk to IronClaw right here."
+already_paired_same_user = "✅ This Telegram account is already connected to your IronClaw user through the workspace bot."
+already_bound_to_other_user = "This Telegram account is already connected to another IronClaw user."
+expired_or_unknown = "This pairing code is expired or unknown. Generate a new code from the Telegram extension in IronClaw."
 
 [channel.ingress]
 route_suffix = "updates"
@@ -402,6 +404,28 @@ method = "post"
 path = "/bot{telegram_bot_token}/deleteWebhook"
 body = {}
 
+# The chat menu button: publish the declared `[channel] commands` to the Bot
+# API command menu at activation (`setMyCommands` replaces the stored list, so
+# it is idempotent) and clear it best-effort at deactivation. Entries must stay
+# in sync with `[channel] commands`; pinned by
+# `telegram_command_menu_matches_the_declared_channel_commands` in
+# crates/app/ironclaw_architecture_tests/tests/telegram_extension_gates.rs.
+[[channel.ingress.activation_calls]]
+method = "post"
+path = "/bot{telegram_bot_token}/setMyCommands"
+body.commands = [
+  { command = "model", description = "Show or choose your preferred LLM model" },
+  { command = "status", description = "Show what the assistant is doing in this conversation" },
+  { command = "new", description = "Start a fresh conversation without deleting the current one" },
+  { command = "stop", description = "Stop the active run in this conversation" },
+  { command = "interrupt", description = "Interrupt the active run in this conversation" },
+]
+
+[[channel.ingress.deactivation_calls]]
+method = "post"
+path = "/bot{telegram_bot_token}/deleteMyCommands"
+body = {}
+
 [[channel.egress]]
 scheme = "https"
 host = "api.telegram.org"
@@ -410,6 +434,8 @@ credential_handle = "telegram_bot_token"
 paths = [
   "/bot{telegram_bot_token}/setWebhook",
   "/bot{telegram_bot_token}/deleteWebhook",
+  "/bot{telegram_bot_token}/setMyCommands",
+  "/bot{telegram_bot_token}/deleteMyCommands",
   "/bot{telegram_bot_token}/sendMessage",
   "/bot{telegram_bot_token}/deleteMessage",
   "/bot{telegram_bot_token}/setMessageReaction",

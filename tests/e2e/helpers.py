@@ -244,6 +244,7 @@ def capture_native_dialogs(page) -> list[str]:
 # DOM differs entirely from the legacy gateway in SEL, so keep these separate.
 SEL_V2 = {
     "root":           "#v2-root",          # SPA mount point (index.html)
+    "theme_root":     "html",
     "login_token":    "#v2-token",         # token input on the login/connect view
     "session_check_error": "[data-testid='session-check-error']",
     "session_check_retry": "[data-testid='session-check-retry']",
@@ -289,6 +290,7 @@ SEL_V2 = {
     "admin_secret_delete_dialog": "[data-testid='admin-secret-delete-dialog']",
     "admin_secret_delete_confirm": "[data-testid='admin-secret-delete-confirm']",
     "sidebar":        "#gateway-sidebar",  # app navigation sidebar
+    "sidebar_nav_for": "nav-{id}",
     "sidebar_button": "#gateway-sidebar button",
     "nav_workspace": "[data-testid='nav-workspace']",
     "workspace_heading": "[data-testid='workspace-heading']",
@@ -319,6 +321,7 @@ SEL_V2 = {
     "settings_model_policy_add_model": "[data-testid='settings-model-policy-add-model']",
     "settings_model_policy_save": "[data-testid='settings-model-policy-save']",
     "settings_model_policy_status": "[data-testid='settings-model-policy-status']",
+    "model_capability_badges": "[data-testid='model-capability-badges']",
     "appearance_theme_light": "[data-testid='appearance-theme-light']",
     "appearance_theme_dark": "[data-testid='appearance-theme-dark']",
     "chat_composer":  "[data-testid='chat-composer']",  # message textarea on /chat
@@ -354,8 +357,13 @@ SEL_V2 = {
     "message_list_load_older": "[data-testid='message-list-load-older']",
     "notification_bell": "[data-testid='notification-bell']",
     "notification_panel": "[data-testid='notification-panel']",
+    "notification_panel_loading": "[data-testid='notification-panel-loading']",
     "notification_row": "[data-testid='notification-row']",
     "notification_unread_dot": "[data-testid='notification-unread-dot']",
+    "notification_mark_all_read": "[data-testid='notification-mark-all-read']",
+    "notification_load_more": "[data-testid='notification-load-more']",
+    "notification_error_banner": "[data-testid='notification-error-banner']",
+    "notification_page_limit": "[data-testid='notification-page-limit']",
     "toast": "[data-testid='toast']",
     "toast_dismiss": "[data-testid='toast-dismiss']",
     "toast_viewport": "[data-rht-toaster]",
@@ -377,6 +385,8 @@ SEL_V2 = {
     "extension_card_for": (
         "[data-testid='extension-card'][data-extension-id='{id}']"
     ),
+    "extension_setup_notice": "[data-tone='info'][role='status']",
+    "extension_configured_notice": "[data-tone='success'][role='status']",
     "extension_primary_action": "[data-extension-primary-action]",
     "extension_return_focus": "[data-extension-return-focus]",
     "extension_more_actions_name": "More actions",
@@ -480,6 +490,9 @@ SEL_V2 = {
     ),
     "automation_action_for": (
         "[data-testid='automation-action-button'][data-automation-id='{id}']"
+    ),
+    "automation_run_now_for": (
+        "[data-testid='automation-run-now-button'][data-automation-id='{id}']"
     ),
     "automation_delete_for": (
         "[data-testid='automation-delete-button'][data-automation-id='{id}']"

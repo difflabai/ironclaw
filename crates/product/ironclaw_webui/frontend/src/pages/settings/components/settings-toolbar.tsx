@@ -1,12 +1,32 @@
-// @ts-nocheck
 import { Button } from "../../../design-system/button";
 import { Icon } from "../../../design-system/icons";
+import { InlineNotice } from "../../../design-system/inline-notice";
 import { SearchField } from "../../../design-system/search-field";
 import React from "react";
 import { useT } from "../../../lib/i18n";
 import { saveBlob } from "../../../lib/download";
 import { useFilePicker } from "../../../hooks/useFilePicker";
 import { NoSupportedSettingsImportError } from "../lib/settings-api";
+
+type SettingsImportPayload = { settings: Record<string, unknown> };
+type SettingsToolbarProps = {
+  settingsExport: object | null;
+  onImport: (payload: SettingsImportPayload) => Promise<unknown>;
+  isImporting: boolean;
+  searchQuery: string;
+  onSearchChange: (value: string) => void;
+  onSearchClear: () => void;
+  onBack?: () => void;
+  canGoBack: boolean;
+};
+
+function isSettingsImportPayload(value: unknown): value is SettingsImportPayload {
+  if (!value || typeof value !== "object") return false;
+  const settings = Reflect.get(value, "settings");
+  return Boolean(
+    settings && typeof settings === "object" && !Array.isArray(settings),
+  );
+}
 
 function downloadJson(filename, data) {
   saveBlob(
@@ -15,11 +35,14 @@ function downloadJson(filename, data) {
   );
 }
 
-function readJsonFile(file) {
+function readJsonFile(file: File): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
       try {
+        if (typeof reader.result !== "string") {
+          throw new Error("Unable to read file as text");
+        }
         resolve(JSON.parse(reader.result));
       } catch (error) {
         reject(error);
@@ -40,7 +63,7 @@ export function SettingsToolbar({
   onSearchClear,
   onBack,
   canGoBack,
-}) {
+}: SettingsToolbarProps) {
   const t = useT();
   const messageTimerRef = React.useRef(null);
   const [message, setMessage] = React.useState(null);
@@ -72,13 +95,7 @@ export function SettingsToolbar({
     async (file) => {
       try {
         const payload = await readJsonFile(file);
-        if (
-          !payload ||
-          typeof payload !== "object" ||
-          !payload.settings ||
-          typeof payload.settings !== "object" ||
-          Array.isArray(payload.settings)
-        ) {
+        if (!isSettingsImportPayload(payload)) {
           throw new Error(t("settings.importInvalid"));
         }
         await onImport(payload);
@@ -168,15 +185,13 @@ export function SettingsToolbar({
         <div className="text-xs font-medium text-iron-400">{t("settings.manageJson")}</div>
         {message &&
         (
-          <div
-            role="status"
-            className={[
-              "mt-1 text-xs",
-              message.tone === "error" ? "text-red-200" : "text-mint",
-            ].join(" ")}
+          <InlineNotice
+            tone={message.tone === "error" ? "danger" : "success"}
+            role={message.tone === "error" ? "alert" : "status"}
+            className="mt-2"
           >
             {message.text}
-          </div>
+          </InlineNotice>
         )}
       </div>
     </div>
