@@ -611,3 +611,7 @@ aarch64-apple-darwin = "macos-14"
 "actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333"
 "actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 "swatinem/rust-cache" = "d1527c8f67ef9af357290475d4af4b0fab8f12e0"
+
+# Legacy libsql TLS branch: attributed SPKI-distrust backport, see vendor/PATCHES.md.
+[patch.crates-io]
+webpki-legacy = { package = "rustls-webpki", path = "vendor/rustls-webpki-legacy" }

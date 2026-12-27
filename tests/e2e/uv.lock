@@ -717,9 +717,10 @@ wheels = [
 [[package]]
 name = "ironclaw-e2e"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
+    { name = "certifi" },
     { name = "cryptography" },
     { name = "httpx" },
     { name = "playwright" },
@@ -739,11 +740,12 @@ vision = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiohttp", specifier = ">=3.9" },
+    { name = "aiohttp", specifier = ">=3.14.4" },
     { name = "anthropic", marker = "extra == 'vision'", specifier = ">=0.40" },
-    { name = "cryptography", specifier = ">=42.0" },
+    { name = "certifi", specifier = ">=2026.10.19" },
+    { name = "cryptography", specifier = ">=50.0.2" },
     { name = "httpx", specifier = ">=0.27" },
-    { name = "playwright", specifier = ">=1.45" },
+    { name = "playwright", specifier = ">=1.64.1" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "pytest-asyncio", specifier = ">=0.23" },
     { name = "pytest-playwright", specifier = ">=0.5" },

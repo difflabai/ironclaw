@@ -12,7 +12,7 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - "vendor/**"
-      - "crates/product/ironclaw_webui/frontend/pnpm-lock.yaml"
+      - "crates/**/frontend/pnpm-lock.yaml"
 
 permissions:
   contents: read

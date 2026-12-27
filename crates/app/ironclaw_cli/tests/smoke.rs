@@ -338,6 +338,16 @@ fn dockerfile_reborn_builds_without_backend_feature_flags() {
         std::fs::read_to_string(workspace_root().join("Dockerfile")).expect("Dockerfile");
 
     assert_no_removed_backend_cargo_features(&dockerfile, "Dockerfile");
+    let chef_stage = dockerfile
+        .split_once(" AS chef\n")
+        .and_then(|(_, tail)| tail.split_once("FROM chef AS planner"))
+        .map(|(stage, _)| stage)
+        .expect("Dockerfile should share its chef stage with the planner");
+    assert!(
+        chef_stage.contains("COPY vendor/rustls-webpki-legacy/ vendor/rustls-webpki-legacy/")
+            && dockerfile.contains("FROM chef AS deps"),
+        "The planner and dependency build must inherit the verifier path patch"
+    );
     assert!(
         dockerfile.contains("--bin ironclaw")
             && dockerfile

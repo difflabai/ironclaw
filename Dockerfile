@@ -63,6 +63,10 @@ RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && corepack enable pnpm \
     && cargo install --locked cargo-chef@0.1.78
 
+# Cargo resolves the libSQL verifier patch during prepare, cook and build.
+# Both build branches inherit the source at its workspace-relative path.
+COPY vendor/rustls-webpki-legacy/ vendor/rustls-webpki-legacy/
+
 FROM chef AS planner
 
 COPY Cargo.toml Cargo.lock ./
