@@ -24,8 +24,8 @@ The workspace-root `integration` feature is empty with zero consumers — a bare
 `.github/actions/setup-rust`'s `toolchain` input default (what CI installs).
 `scripts/ci/lib/rust_toolchain_contracts.py` enforces that they are equal — it
 does not make either one derive from the other, so a bump edits both in the
-same PR or the gate fails. 35 CI jobs across 11 workflow files need a toolchain
-and all 35 reach the composite today, with no allowlist — re-check with
+same PR or the gate fails. 36 CI jobs across 13 workflow files need a toolchain
+and all 36 reach the composite today, with no allowlist — re-check with
 `python3 scripts/ci/ws12_workflow_contracts.py`, whose
 `validate_rust_jobs_reach_the_composite` fails the build on a job that runs
 cargo, or a hermetic runner, without it. That count covers `.github/workflows`
@@ -34,8 +34,8 @@ only; the cargo-dist release lane is outside it, because no job there names
 container matrix entries only — hosted-runner entries resolve the pin from
 `rust-toolchain.toml` themselves but get no mold and no explicit
 `RUSTUP_TOOLCHAIN` export. That condition is itself pinned, in both the
-generated workflow and `.github/dist-build-setup.yml`. The two `nightly-2025-11-01` coverage
-lanes pass an explicit `toolchain:` input, and Docker builds are the one path
+generated workflow and `.github/dist-build-setup.yml`. The four `nightly-2026-10-07` coverage
+jobs pass an explicit `toolchain:` input, and Docker builds are the one path
 outside this contract
 (the build context excludes `rust-toolchain.toml`, so images stay on their
 base-image toolchain). The same module also fails the build on a direct

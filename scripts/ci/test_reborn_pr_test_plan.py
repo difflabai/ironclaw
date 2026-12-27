@@ -1126,13 +1126,13 @@ class RebornPrTestPlanTests(unittest.TestCase):
             lane_runner,
         )
 
-    def test_selected_integration_lane_keeps_msrv_override(self) -> None:
+    def test_selected_integration_lane_requires_locked_dependencies(self) -> None:
         lane_runner = (
             ROOT / "scripts/ci/reborn-coverage-lane-run.sh"
         ).read_text(encoding="utf-8")
         self.assertIn(
             'cargo test -p ironclaw_integration_tests "${test_args[@]}" '
-            "\\\n    --no-fail-fast --ignore-rust-version -- --nocapture",
+            "\\\n    --no-fail-fast --locked -- --nocapture",
             lane_runner,
         )
         local_ratchet = (
