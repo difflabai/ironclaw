@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 
 use printpdf::{
     BuiltinFont, Color, Mm, Op, ParsedFont, PdfDocument, PdfFontHandle, PdfPage, PdfSaveOptions,
-    Point, Pt, Rgb, TextItem,
+    Pt, Rgb, TextItem, TextMatrix,
 };
 
 use crate::error::DocumentError;
@@ -676,17 +676,16 @@ impl Layout {
             self.break_page();
         }
         self.cursor_y -= line_height;
-        let baseline = self.cursor_y;
+        // Layout uses absolute page coordinates in points. SetTextCursor (Td)
+        // would add them to the previous word's position on every move.
+        let position = |x| Op::SetTextMatrix {
+            matrix: TextMatrix::Translate(Pt(x), Pt(self.cursor_y)),
+        };
 
         if first_line && let Some(marker) = marker {
             let marker_width = self.metrics.width(marker, BuiltinFont::Helvetica, size);
             self.ops.extend([
-                Op::SetTextCursor {
-                    pos: Point::new(
-                        Mm((left - marker_width - size.0 * 0.35) / PT_PER_MM),
-                        Mm(baseline / PT_PER_MM),
-                    ),
-                },
+                position(left - marker_width - size.0 * 0.35),
                 Op::SetFont {
                     font: PdfFontHandle::Builtin(BuiltinFont::Helvetica),
                     size,
@@ -716,9 +715,7 @@ impl Layout {
             // switch fonts mid-string, and emitting a bold run without
             // repositioning drifts the rest of the line.
             self.ops.extend([
-                Op::SetTextCursor {
-                    pos: Point::new(Mm(x / PT_PER_MM), Mm(baseline / PT_PER_MM)),
-                },
+                position(x),
                 Op::SetFont {
                     font: PdfFontHandle::Builtin(style.font()),
                     size,
@@ -992,7 +989,7 @@ mod tests {
         assert_eq!(joined, "a & b & c");
     }
 
-    fn rendered_text(html: &str) -> String {
+    fn rendered_document(html: &str) -> PdfDocument {
         let pdf = html_to_pdf(html, &PdfOptions::default()).unwrap();
         let mut warnings = Vec::new();
         let document = PdfDocument::parse(
@@ -1008,6 +1005,34 @@ mod tests {
             "generated PDF must parse cleanly: {warnings:?}"
         );
         document
+    }
+
+    #[test]
+    fn styled_words_and_list_markers_stay_on_the_page() {
+        // Extracting strings alone also returns text positioned outside the page.
+        // Check the geometry after serialization and parsing, as a viewer sees it.
+        let document = rendered_document(
+            "<p>First <strong>second</strong></p><ol><li>Third</li><li>Fourth</li></ol>",
+        );
+        let pages = document.extract_text_boxes();
+        assert_eq!(pages.len(), 1);
+        let page = &pages[0];
+        let mut text = String::new();
+        for word in page.lines.iter().flat_map(|line| &line.words) {
+            text.push_str(&word.text);
+            let [left, top, right, bottom] = word.bbox;
+            assert!(
+                left >= 0.0 && top >= 0.0 && right <= page.width && bottom <= page.height,
+                "word {:?} outside page bounds at {:?}",
+                word.text,
+                word.bbox
+            );
+        }
+        assert_eq!(text, "Firstsecond1.Third2.Fourth");
+    }
+
+    fn rendered_text(html: &str) -> String {
+        rendered_document(html)
             .extract_text()
             .into_iter()
             .flatten()
