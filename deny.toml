@@ -3,8 +3,8 @@ unmaintained = "workspace"
 yanked = "deny"
 ignore = [
     # Pre-existing advisories — tracked for upgrade in separate PRs
-    # rustls-webpki advisories — 0.102.8 remains pinned by a libsql 0.10.0 transitive dep
-    # (via rustls 0.22 → hyper-rustls 0.25); keep ignored until that pin is gone.
+    # libsql 0.10.0 still depends on rustls 0.22 through hyper-rustls 0.25.
+    # The local webpki backport only covers key distrust (vendor/PATCHES.md).
     # RUSTSEC-2026-0104: panic on empty `onlySomeReasons` BIT STRING during CRL parsing.
     # We do not use CRLs, and the advisory explicitly notes apps that don't parse CRLs
     # are unaffected. Same transitive pin as 0049/0098/0099 — tracked with them.
