@@ -1,0 +1,81 @@
+name: Container checks
+
+on:
+  pull_request:
+    branches: [develop]
+    paths:
+      - ".github/workflows/container-checks.yml"
+      - ".dockerignore"
+      - "Dockerfile"
+      - "infra/runner/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "vendor/**"
+      - "crates/**/frontend/pnpm-lock.yaml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Verify ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # Each build gets fresh disk space. Limit each PR to one runner at a time.
+      max-parallel: 1
+      matrix:
+        target: [runner, postgres, runtime]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the runner image without registering it
+        if: matrix.target == 'runner'
+        run: |
+          docker build --tag ironclaw-runner:check infra/runner
+          docker run --rm --network none --entrypoint /bin/bash ironclaw-runner:check \
+            -n /usr/local/bin/entrypoint.sh
+
+      - uses: ./.github/actions/setup-rust
+        if: matrix.target == 'postgres'
+        with:
+          mold: true
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.target == 'postgres'
+        with:
+          node-version: "22"
+
+      - name: Exercise Postgres-backed integration suites
+        if: matrix.target == 'postgres'
+        env:
+          CARGO_INCREMENTAL: "0"
+          RUST_MIN_STACK: "67108864"
+        run: |
+          corepack enable pnpm
+          docker pull postgres:16-alpine
+          # These five suites use StorageMode::Postgres. Provisioning failures
+          # are fatal in the integration harness. Include their parity cases.
+          scripts/ci/run-hermetic-deterministic-suite.sh command \
+            cargo test --locked -p ironclaw_integration_tests \
+              --test reborn_integration_backend_matrix \
+              --test reborn_integration_db_write_canonical \
+              --test reborn_integration_extension_delivery \
+              --test reborn_integration_extension_ingress \
+              --test reborn_integration_extension_runtime \
+              -- --test-threads=1
+
+      - name: Build and smoke-test the shipping image
+        if: matrix.target == 'runtime'
+        run: |
+          docker build --target runtime --tag ironclaw:check .
+          docker run --rm --network none --entrypoint /usr/local/bin/ironclaw \
+            ironclaw:check --version

@@ -5728,7 +5728,7 @@ dependencies = [
  "log",
  "ring",
  "rustls-pki-types",
- "rustls-webpki 0.102.8",
+ "rustls-webpki 0.102.9+security.emudhra.1",
  "subtle",
  "zeroize",
 ]
@@ -5820,9 +5820,7 @@ checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
 
 [[package]]
 name = "rustls-webpki"
-version = "0.102.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64ca1bc8749bd4cf37b5ce386cc146580777b4e8572c7b97baf22c83f444bee9"
+version = "0.102.9+security.emudhra.1"
 dependencies = [
  "ring",
  "rustls-pki-types",
